@@ -575,11 +575,17 @@ class FoxChanel:
             flow["send_at"] = time.time() + delay
             flow["channel_link"] = link
             flow["stage"] = "confirm"
-            timing = "همین الان" if delay == 0 else f"{self._duration_label(delay)} دیگر"
-            await event.reply(
-                f"📋 پیش‌نمایش بالا برای کانال «{title}» است.\nزمان ارسال: {timing}\n"
-                "برای نهایی‌کردن و زمان‌بندی بنویسید «تایید»؛ برای لغو «لغو» را بفرستید."
+            timing = "همین حالا" if delay == 0 else f"{self._duration_label(delay)} دیگر"
+            preview_body = (
+                f"《 کانال «{title}» است.\n"
+                f"《 زمان ارسال: {timing}\n"
+                "برای نهایی کردن و زمان بندی بنویسید\n"
+                "«تایید»؛ برای لغو «لغو» را بفرستید."
             )
+            preview_text, preview_entities = self._quoted_template(
+                "پیش نمایش بالا برای 📋", preview_body
+            )
+            await event.reply(preview_text, formatting_entities=preview_entities)
             return
         if action == "post_confirm":
             if flow.get("stage") != "confirm":

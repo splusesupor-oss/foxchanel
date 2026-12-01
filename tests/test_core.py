@@ -277,7 +277,13 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 await app.on_message(now)
                 await app.queues["post"].join()
                 self.assertEqual(app.post_flows[(-10001, 37858988)]["stage"], "confirm")
-                self.assertTrue(any("پیش‌نمایش" in text for text in now.replies))
+                self.assertEqual(
+                    now.replies[0],
+                    "پیش نمایش بالا برای 📋\n《 کانال «test_channel» است.\n"
+                    "《 زمان ارسال: همین حالا\nبرای نهایی کردن و زمان بندی بنویسید\n"
+                    "«تایید»؛ برای لغو «لغو» را بفرستید.",
+                )
+                self.assertEqual(len(now.reply_entities[0]), 2)
 
                 confirm = FakeEvent("تایید")
                 await app.on_message(confirm)
