@@ -25,6 +25,8 @@ def parse_command(text: str) -> tuple[str, str] | None:
     text = (text or "").strip()
     if text == OWNER_COMMAND:
         return "owner", ""
+    if text in {"فعال سازی", "فعال‌سازی"}:
+        return "activate", ""
     if text.startswith(CHANNEL_PREFIX):
         value = text[len(CHANNEL_PREFIX):].strip()
         return ("channel", value) if value else None
@@ -58,6 +60,19 @@ def normalize_channel_link(value: str) -> tuple[str, str]:
     if re.fullmatch(r"@?[A-Za-z0-9_]{3,64}", path):
         return "public", path.lstrip("@")
     raise ValueError("قالب لینک کانال سروش‌پلاس شناخته نشد.")
+
+
+def channel_link_from_text(text: str) -> str:
+    """Extract the first supported Soroush channel URL/@username from text."""
+    candidates = re.findall(r"https?://[^\s<>]+|@[A-Za-z0-9_]{3,64}", text or "")
+    for candidate in candidates:
+        candidate = candidate.rstrip(".,؛،!؟)】]")
+        try:
+            normalize_channel_link(candidate)
+            return candidate
+        except ValueError:
+            continue
+    raise UserFacingError("پیام ریپلای‌شده لینک معتبر کانال سروش‌پلاس ندارد.")
 
 
 def is_authorized(global_owner_id: int, group_owner_ids: list[int], sender_id: int | None) -> bool:

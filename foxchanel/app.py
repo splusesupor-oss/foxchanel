@@ -7,7 +7,14 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .core import Registry, UserFacingError, is_authorized, normalize_channel_link, parse_command
+from .core import (
+    Registry,
+    UserFacingError,
+    channel_link_from_text,
+    is_authorized,
+    normalize_channel_link,
+    parse_command,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = Path(os.getenv("FOXCHANEL_STATE_PATH", str(ROOT / "data" / "state.json")))
@@ -71,6 +78,16 @@ class FoxChanel:
         if not parsed:
             return
         kind, argument = parsed
+        if kind == "activate":
+            try:
+                replied = await event.get_reply_message()
+                if replied is None:
+                    raise UserFacingError("روی پیام لینک کانال ریپلای کنید و «فعال سازی» بفرستید.")
+                argument = channel_link_from_text(getattr(replied, "raw_text", "") or "")
+                kind = "channel"
+            except UserFacingError as error:
+                await event.reply(str(error))
+                return
         group_id = getattr(event, "chat_id", None)
         sender_id = getattr(event, "sender_id", None)
         if group_id is None or getattr(event, "is_private", False):

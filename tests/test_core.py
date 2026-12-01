@@ -4,11 +4,18 @@ import unittest
 from pathlib import Path
 
 from foxchanel.app import FoxChanel
-from foxchanel.core import Registry, is_authorized, normalize_channel_link, parse_command
+from foxchanel.core import (
+    Registry,
+    channel_link_from_text,
+    is_authorized,
+    normalize_channel_link,
+    parse_command,
+)
 
 
 class FakeReply:
     sender_id = 2468
+    raw_text = "https://splus.ir/joingroup/AYyWMHOAvPTuT_KEiwZpMQ"
 
 
 class FakeEvent:
@@ -34,6 +41,9 @@ class FakeClient:
     async def get_entity(self, target):
         return {"public": target}
 
+    async def __call__(self, request):
+        return type("InviteResult", (), {"chat": {"private": request.hash}})()
+
     async def send_message(self, entity, text):
         self.sent.append((entity, text))
 
@@ -41,6 +51,8 @@ class FakeClient:
 class CoreTests(unittest.TestCase):
     def test_command_parser(self):
         self.assertEqual(parse_command("ثبت مالک"), ("owner", ""))
+        self.assertEqual(parse_command("فعال سازی"), ("activate", ""))
+        self.assertEqual(parse_command("فعال‌سازی"), ("activate", ""))
         self.assertEqual(parse_command("ثبت کانال @my_channel"), ("channel", "@my_channel"))
         self.assertEqual(parse_command("ارسال پیام سلام"), ("send", "سلام"))
         self.assertIsNone(parse_command("ارسال پیام   "))
@@ -50,6 +62,10 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(normalize_channel_link("@test_channel"), ("public", "test_channel"))
         self.assertEqual(normalize_channel_link("https://splus.ir/test_channel"), ("public", "test_channel"))
         self.assertEqual(normalize_channel_link("https://splus.ir/joingroup/AbC_12"), ("private", "AbC_12"))
+        self.assertEqual(
+            channel_link_from_text("https://splus.ir/joingroup/AYyWMHOAvPTuT_KEiwZpMQ فعال سازی"),
+            "https://splus.ir/joingroup/AYyWMHOAvPTuT_KEiwZpMQ",
+        )
         with self.assertRaises(ValueError):
             normalize_channel_link("https://t.me/test_channel")
 
@@ -85,7 +101,7 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 await app.queues["owner"].join()
                 self.assertTrue(any("مالک" in reply for reply in owner_event.replies))
 
-                setup_event = FakeEvent("ثبت کانال @test_channel", sender_id=2468)
+                setup_event = FakeEvent("فعال سازی", sender_id=2468, reply=FakeReply())
                 await app.on_message(setup_event)
                 await app.queues["channel"].join()
                 self.assertTrue(any("ثبت شد" in reply for reply in setup_event.replies))
@@ -93,7 +109,10 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 send_event = FakeEvent("ارسال پیام سلام", sender_id=2468)
                 await app.on_message(send_event)
                 await app.queues["send"].join()
-                self.assertEqual(client.sent, [({"public": "test_channel"}, "سلام")])
+                self.assertEqual(
+                    client.sent,
+                    [({"private": "AYyWMHOAvPTuT_KEiwZpMQ"}, "سلام")],
+                )
                 self.assertTrue(any("ارسال شد" in reply for reply in send_event.replies))
             finally:
                 await app.close()
