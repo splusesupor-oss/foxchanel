@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from foxchanel.app import FoxChanel
 from foxchanel.core import (
@@ -26,9 +27,14 @@ class FakeEvent:
         self.is_private = False
         self.reply_target = reply
         self.replies = []
+        self.reply_entities = []
 
-    async def reply(self, text):
+    async def reply(self, text, **kwargs):
         self.replies.append(text)
+        self.reply_entities.append(kwargs.get("formatting_entities", []))
+
+    async def get_chat(self):
+        return type("Chat", (), {"title": "گروه آزمایشی"})()
 
     async def get_reply_message(self):
         return self.reply_target
@@ -39,10 +45,15 @@ class FakeClient:
         self.sent = []
 
     async def get_entity(self, target):
-        return {"public": target}
+        return SimpleNamespace(title=target)
+
+    async def get_input_entity(self, entity):
+        return entity
 
     async def __call__(self, request):
-        return type("InviteResult", (), {"chat": {"private": request.hash}})()
+        if hasattr(request, "filter"):
+            return type("Participants", (), {"users": [], "participants": []})()
+        return SimpleNamespace(chat=SimpleNamespace(title="کانال آزمایشی"))
 
     async def send_message(self, entity, text):
         self.sent.append((entity, text))
@@ -99,23 +110,59 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 owner_event = FakeEvent("ثبت مالک", reply=FakeReply())
                 await app.on_message(owner_event)
                 await app.queues["owner"].join()
-                self.assertTrue(any("مالک" in reply for reply in owner_event.replies))
+                self.assertEqual(
+                    owner_event.replies[0],
+                    "◓ مالک ثبت شد: شناسایی نشد\n◓ نام کانال: ثبت نشده\n◓ نام گروه: گروه آزمایشی",
+                )
 
                 setup_event = FakeEvent("فعال سازی", sender_id=2468, reply=FakeReply())
                 await app.on_message(setup_event)
                 await app.queues["channel"].join()
-                self.assertTrue(any("ثبت شد" in reply for reply in setup_event.replies))
+                self.assertEqual(
+                    setup_event.replies[0],
+                    "روباه در چنل فعال سازی شد\nمالک کانال\n🧔: شناسایی نشد\n"
+                    "ادمین های کانال\nندارد\nبرای دریافت دستورات بنویسید راهنما\n"
+                    "به درستی راهنما رو بخوانید\nکانال راهنما: ثبت نشده",
+                )
+                self.assertEqual(len(setup_event.reply_entities[0]), 2)
+                self.assertNotIn("\n\n", setup_event.replies[0])
 
                 send_event = FakeEvent("ارسال پیام سلام", sender_id=2468)
                 await app.on_message(send_event)
                 await app.queues["send"].join()
                 self.assertEqual(
                     client.sent,
-                    [({"private": "AYyWMHOAvPTuT_KEiwZpMQ"}, "سلام")],
+                    [(SimpleNamespace(title="کانال آزمایشی"), "سلام")],
                 )
                 self.assertTrue(any("ارسال شد" in reply for reply in send_event.replies))
             finally:
                 await app.close()
+
+    async def test_channel_owner_and_admins_are_mapped_from_participant_roles(self):
+        class ParticipantCreator:
+            user_id = 101
+
+        class ParticipantAdmin:
+            user_id = 202
+
+        class AdminClient:
+            async def get_input_entity(self, entity):
+                return entity
+
+            async def __call__(self, request):
+                return SimpleNamespace(
+                    users=[
+                        SimpleNamespace(id=101, username="channelboss", first_name=""),
+                        SimpleNamespace(id=202, username="mod_one", first_name=""),
+                    ],
+                    participants=[ParticipantCreator(), ParticipantAdmin()],
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FoxChanel(AdminClient(), global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            owner, admins = await app._channel_admin_info(object())
+            self.assertEqual(owner, "@channelboss")
+            self.assertEqual(admins, ["@mod_one"])
 
     async def test_non_owner_cannot_configure_channel(self):
         with tempfile.TemporaryDirectory() as tmp:

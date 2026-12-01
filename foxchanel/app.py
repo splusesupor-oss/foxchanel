@@ -134,14 +134,108 @@ class FoxChanel:
             finally:
                 queue.task_done()
 
+    @staticmethod
+    def _display_name(user: Any) -> str:
+        if user is None:
+            return "شناسایی نشد"
+        username = getattr(user, "username", None)
+        if username:
+            return f"@{username.lstrip('@')}"
+        name = " ".join(
+            str(value).strip()
+            for value in (getattr(user, "first_name", None), getattr(user, "last_name", None))
+            if value and str(value).strip()
+        )
+        return name or getattr(user, "title", None) or "شناسایی نشد"
+
+    @staticmethod
+    def _utf16_length(value: str) -> int:
+        return len(value.encode("utf-16-le")) // 2
+
+    @classmethod
+    def _blockquote_entities(cls, text: str, quoted_lines: set[str]) -> list[Any]:
+        from splusthon.tl.types import MessageEntityBlockquote
+
+        entities = []
+        offset = 0
+        for line in text.split("\n"):
+            if line in quoted_lines:
+                entities.append(MessageEntityBlockquote(offset=offset, length=cls._utf16_length(line)))
+            offset += cls._utf16_length(line) + 1
+        return entities
+
+    async def _group_title(self, event: Any) -> str:
+        try:
+            chat = await event.get_chat()
+            return str(getattr(chat, "title", None) or "دریافت نشد")
+        except Exception:
+            return "دریافت نشد"
+
     async def _register_owner(self, event: Any, group_id: int) -> None:
         reply = await event.get_reply_message()
         user_id = getattr(reply, "sender_id", None) if reply else None
         if user_id is None:
             await event.reply("برای ثبت مالک، روی پیام همان شخص ریپلای کنید و «ثبت مالک» بفرستید.")
             return
+        user = getattr(reply, "sender", None)
+        if user is None and hasattr(reply, "get_sender"):
+            try:
+                user = await reply.get_sender()
+            except Exception:
+                user = None
         await self.registry.set_owner(group_id, int(user_id))
-        await event.reply("✅ مالک این گروه و کانالِ متصل ثبت شد.")
+        record = await self.registry.group(group_id)
+        channel_title = "ثبت نشده"
+        link = record.get("channel")
+        if link:
+            try:
+                channel = await self._resolve_channel(link)
+                channel_title = str(getattr(channel, "title", None) or "دریافت نشد")
+            except Exception:
+                channel_title = "دریافت نشد"
+        lines = [
+            f"◓ مالک ثبت شد: {self._display_name(user)}",
+            f"◓ نام کانال: {channel_title}",
+            f"◓ نام گروه: {await self._group_title(event)}",
+        ]
+        await event.reply("\n".join(lines))
+
+    async def _channel_admin_info(self, entity: Any) -> tuple[str, list[str]]:
+        from splusthon.tl import functions, types
+
+        channel = await self.client.get_input_entity(entity)
+        owner = None
+        admins: list[str] = []
+        seen_admins: set[int] = set()
+        offset = 0
+        limit = 100
+        for _ in range(10):
+            result = await self.client(
+                functions.channels.GetParticipantsRequest(
+                    channel=channel,
+                    filter=types.ChannelParticipantsAdmins(),
+                    offset=offset,
+                    limit=limit,
+                    hash=0,
+                )
+            )
+            users = getattr(result, "users", None) or []
+            participants = getattr(result, "participants", None) or []
+            user_by_id = {getattr(user, "id", None): user for user in users}
+            for participant in participants:
+                user_id = getattr(participant, "user_id", None)
+                user = user_by_id.get(user_id)
+                participant_type = type(participant).__name__.lower()
+                is_creator = "creator" in participant_type or bool(getattr(participant, "is_creator", False))
+                if is_creator:
+                    owner = self._display_name(user)
+                elif "admin" in participant_type and user_id not in seen_admins:
+                    seen_admins.add(user_id)
+                    admins.append(self._display_name(user))
+            if len(users) < limit:
+                break
+            offset += len(users)
+        return owner or "شناسایی نشد", admins
 
     async def _resolve_channel(self, link: str) -> Any:
         cached = self.channel_cache.get(link)
@@ -167,9 +261,27 @@ class FoxChanel:
 
     async def _register_channel(self, event: Any, group_id: int, link: str) -> None:
         # Validate before changing persistent association; never auto-join invite links.
-        await self._resolve_channel(link)
+        entity = await self._resolve_channel(link)
         await self.registry.set_channel(group_id, link)
-        await event.reply("✅ کانال برای همین گروه ثبت شد. حساب سشن‌دار باید از قبل عضو و ادمینِ کانال باشد.")
+        try:
+            channel_owner, admins = await self._channel_admin_info(entity)
+        except Exception:
+            channel_owner, admins = "دریافت نشد (دسترسی کافی نیست)", []
+        admin_lines = [f"{index}- {name}" for index, name in enumerate(admins, 1)] or ["ندارد"]
+        help_channel = os.getenv("FOXCHANEL_HELP_CHANNEL", "ثبت نشده").strip() or "ثبت نشده"
+        lines = [
+            "روباه در چنل فعال سازی شد",
+            "مالک کانال",
+            f"🧔: {channel_owner}",
+            "ادمین های کانال",
+            *admin_lines,
+            "برای دریافت دستورات بنویسید راهنما",
+            "به درستی راهنما رو بخوانید",
+            f"کانال راهنما: {help_channel}",
+        ]
+        text = "\n".join(lines)
+        entities = self._blockquote_entities(text, {"مالک کانال", "ادمین های کانال"})
+        await event.reply(text, formatting_entities=entities)
 
     async def _send_message(self, event: Any, group_id: int, text: str) -> None:
         record = await self.registry.group(group_id)
