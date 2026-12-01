@@ -85,6 +85,13 @@ class FoxChanel:
                 self._arm_scheduled_post(post_id, post)
             elif post.get("status") == "sending":
                 await self.registry.update_scheduled_post(post_id, status="failed", error="process_interrupted")
+                try:
+                    await self.client.send_message(
+                        post.get("group_id"),
+                        "⚠️ اجرای قبلی هنگام ارسال قطع شد؛ ممکن است پست کامل یا ناقص رسیده باشد. برای جلوگیری از تکرار، خودکار دوباره فرستاده نشد.",
+                    )
+                except Exception:
+                    pass
 
     async def close(self) -> None:
         for task in (*self.workers, *self.schedule_tasks.values()):
