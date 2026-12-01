@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from .core import (
     normalize_channel_link,
     normalize_command_text,
     parse_command,
+    parse_delay_seconds,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,7 @@ STATE_PATH = Path(os.getenv("FOXCHANEL_STATE_PATH", str(ROOT / "data" / "state.j
 OWNER_CONFIG = ROOT / "config" / "owner.json"
 PHOTO_SESSION_TTL = 900
 PHOTO_COMMANDS = {"فعال سازی": "فعال سازی", "فعال‌سازی": "فعال سازی", "ثبت مالک": "ثبت مالک"}
+POST_FLOW_TTL = 3600
 
 
 def load_local_env() -> None:
@@ -52,7 +55,7 @@ def invite_hash(link: str) -> tuple[str, str]:
 
 
 class FoxChanel:
-    """Three bounded worker queues keep owner, setup and publish work independent."""
+    """Bounded, independent command queues plus a separate timed publisher."""
 
     def __init__(self, client: Any, global_owner_id: int, state_path: Path = STATE_PATH):
         self.client = client
@@ -63,24 +66,57 @@ class FoxChanel:
             "channel": asyncio.Queue(maxsize=32),
             "send": asyncio.Queue(maxsize=32),
             "photo": asyncio.Queue(maxsize=16),
+            "post": asyncio.Queue(maxsize=32),
         }
+        self.publish_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.channel_cache: dict[str, Any] = {}
         self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
+        self.post_flows: dict[tuple[int, int], dict[str, Any]] = {}
+        self.schedule_tasks: dict[str, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
 
     async def start(self) -> None:
         await self.registry.load()
         for kind, queue in self.queues.items():
             self.workers.append(asyncio.create_task(self._worker(kind, queue), name=f"foxchanel-{kind}"))
+        self.workers.append(asyncio.create_task(self._publish_worker(), name="foxchanel-publisher"))
+        for post_id, post in (await self.registry.scheduled_posts()).items():
+            if post.get("status") == "scheduled":
+                self._arm_scheduled_post(post_id, post)
+            elif post.get("status") == "sending":
+                await self.registry.update_scheduled_post(post_id, status="failed", error="process_interrupted")
 
     async def close(self) -> None:
-        for task in self.workers:
+        for task in (*self.workers, *self.schedule_tasks.values()):
             task.cancel()
-        if self.workers:
-            await asyncio.gather(*self.workers, return_exceptions=True)
+        tasks = [*self.workers, *self.schedule_tasks.values()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.workers.clear()
+        self.schedule_tasks.clear()
+
+    def _arm_scheduled_post(self, post_id: str, post: dict[str, Any]) -> None:
+        if post_id in self.schedule_tasks:
+            return
+
+        async def wait_and_enqueue() -> None:
+            try:
+                delay = max(0.0, float(post.get("send_at", 0)) - time.time())
+                if delay:
+                    await asyncio.sleep(delay)
+                await self.publish_queue.put(post_id)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self.schedule_tasks.pop(post_id, None)
+
+        self.schedule_tasks[post_id] = asyncio.create_task(
+            wait_and_enqueue(), name=f"foxchanel-scheduled-{post_id[:8]}"
+        )
 
     async def on_message(self, event: Any) -> None:
         raw_text = getattr(event, "raw_text", "") or ""
+        normalized = normalize_command_text(raw_text)
         parsed = parse_command(raw_text)
         group_id = getattr(event, "chat_id", None)
         sender_id = getattr(event, "sender_id", None)
@@ -97,19 +133,42 @@ class FoxChanel:
             return
 
         session_key = (group_id, sender_id) if sender_id is not None else None
-        pending = self.photo_sessions.get(session_key) if session_key else None
-        if pending and time.monotonic() - pending[1] > PHOTO_SESSION_TTL:
+        photo_pending = self.photo_sessions.get(session_key) if session_key else None
+        if photo_pending and time.monotonic() - photo_pending[1] > PHOTO_SESSION_TTL:
             self.photo_sessions.pop(session_key, None)
-            pending = None
-        if pending and sender_id == self.global_owner_id:
-            normalized = normalize_command_text(raw_text)
+            photo_pending = None
+        if photo_pending and sender_id == self.global_owner_id:
             if normalized == "لغو تنظیم عکس":
                 parsed = ("photo_cancel", "")
             elif self._is_photo_message(getattr(event, "message", None)):
-                parsed = ("photo_capture", pending[0])
+                parsed = ("photo_capture", photo_pending[0])
             elif parsed is None:
                 await event.reply("لطفاً عکس را ارسال کنید یا «لغو تنظیم عکس» بنویسید.")
                 return
+
+        post_pending = self.post_flows.get(session_key) if session_key else None
+        if post_pending and time.monotonic() - post_pending.get("created", 0) > POST_FLOW_TTL:
+            self.post_flows.pop(session_key, None)
+            post_pending = None
+        if post_pending:
+            stage = post_pending.get("stage")
+            if stage == "content":
+                if normalized == "پایان محتوا":
+                    parsed = ("post_finish", "")
+                elif normalized == "لغو":
+                    parsed = ("post_cancel", "")
+                else:
+                    parsed = ("post_content", "")
+            elif stage == "time":
+                parsed = ("post_cancel", "") if normalized == "لغو" else ("post_time", raw_text)
+            elif stage == "confirm":
+                if normalized in {"تایید", "تأیید"}:
+                    parsed = ("post_confirm", "")
+                elif normalized == "لغو":
+                    parsed = ("post_cancel", "")
+                elif parsed is None:
+                    await event.reply("برای نهایی‌کردن بنویسید «تایید» یا برای لغو «لغو».")
+                    return
 
         if not parsed:
             return
@@ -130,6 +189,8 @@ class FoxChanel:
                 await event.reply("فقط مالک سراسری می‌تواند عکس دستورات را تنظیم کند.")
                 return
             queue_name = "photo"
+        elif kind == "help":
+            queue_name = "post"
         else:
             record = await self.registry.group(group_id)
             owners = [int(x) for x in record.get("owners", [])]
@@ -139,10 +200,10 @@ class FoxChanel:
                     return
             elif not is_authorized(self.global_owner_id, owners, sender_id):
                 return
-            queue_name = kind
+            queue_name = "post" if kind.startswith("post_") else kind
 
         queue = self.queues[queue_name]
-        queued_argument = (kind, argument) if queue_name == "photo" else argument
+        queued_argument = (kind, argument) if queue_name in {"photo", "post"} else argument
         try:
             queue.put_nowait((event, group_id, sender_id, queued_argument))
         except asyncio.QueueFull:
@@ -166,6 +227,9 @@ class FoxChanel:
                 elif kind == "photo":
                     action, value = argument
                     await self._handle_photo_action(event, group_id, sender_id, action, value)
+                elif kind == "post":
+                    action, value = argument
+                    await self._handle_post_action(event, group_id, sender_id, action, value)
                 else:
                     await self._send_message(event, group_id, argument)
             except asyncio.CancelledError:
@@ -411,6 +475,254 @@ class FoxChanel:
         else:
             await event.reply(text)
 
+    async def _handle_post_action(
+        self, event: Any, group_id: int, sender_id: int, action: str, value: str
+    ) -> None:
+        key = (group_id, sender_id)
+        flow = self.post_flows.get(key)
+        if action == "help":
+            await self._send_help(event)
+            return
+        if action == "post_start":
+            if flow:
+                await event.reply("یک فرایند پست باز دارید؛ آن را با «لغو» ببندید یا با «پایان محتوا» ادامه دهید.")
+                return
+            record = await self.registry.group(group_id)
+            if not record.get("channel"):
+                await event.reply("ابتدا کانال این گروه را با «ثبت کانال [لینک]» یا ریپلای و «فعال سازی» ثبت کنید.")
+                return
+            self.post_flows[key] = {"stage": "content", "refs": [], "created": time.monotonic()}
+            await event.reply("محتوای پست را همین‌جا بفرستید؛ متن، عکس، ویدیو، موسیقی و پیام‌های ترکیبی پذیرفته می‌شوند. برای پایان بنویسید «پایان محتوا».")
+            return
+        if action == "post_cancel":
+            if not flow:
+                await event.reply("پست در حال تنظیمی ندارید.")
+                return
+            self.post_flows.pop(key, None)
+            await self._delete_post_sources(flow.get("refs", []))
+            await event.reply("✅ پیش‌نویس پست لغو شد و هیچ پستی ارسال نمی‌شود.")
+            return
+        if not flow:
+            await event.reply("فرایند پست پیدا نشد؛ دوباره «پست خودکار» را بفرستید.")
+            return
+        if action == "post_content":
+            if flow.get("stage") != "content":
+                return
+            message = getattr(event, "message", None)
+            if message is None or (not getattr(message, "raw_text", None) and not getattr(message, "media", None)):
+                await event.reply("این پیام محتوای قابل‌ارسال ندارد؛ متن یا رسانه بفرستید.")
+                return
+            message_id = getattr(message, "id", None) or getattr(event, "id", None)
+            if message_id is None:
+                await event.reply("شناسهٔ پیام دریافت نشد؛ این بخش به پیش‌نویس اضافه نشد.")
+                return
+            flow["refs"].append({
+                "chat_id": group_id,
+                "message_id": int(message_id),
+                "album_id": getattr(message, "grouped_id", None),
+            })
+            await event.reply(f"✅ بخش {len(flow['refs'])} دریافت شد؛ ادامه دهید یا «پایان محتوا» بنویسید.")
+            return
+        if action == "post_finish":
+            if flow.get("stage") != "content" or not flow.get("refs"):
+                await event.reply("هنوز محتوایی دریافت نشده؛ ابتدا متن یا رسانه بفرستید.")
+                return
+            flow["stage"] = "time"
+            await event.reply("چند ساعت، دقیقه یا ثانیهٔ دیگر ارسال شود؟ نمونه: «۱ ساعت»، «۱:۲۰» (۱ دقیقه و ۲۰ ثانیه)، «۱:۰۰:۲۰» (۱ ساعت و ۲۰ ثانیه). برای ارسال فوری بنویسید «الان».")
+            return
+        if action == "post_time":
+            if flow.get("stage") != "time":
+                return
+            delay = parse_delay_seconds(value)
+            if delay is None:
+                await event.reply("زمان را به‌صورت «۱ ساعت»، «۲۰ دقیقه»، «۳۰ ثانیه»، «۱:۲۰» یا «الان» بفرستید.")
+                return
+            record = await self.registry.group(group_id)
+            link = record.get("channel")
+            if not link:
+                await event.reply("کانال این گروه ثبت نیست؛ پیش‌نویس لغو شد. ابتدا کانال را ثبت کنید.")
+                self.post_flows.pop(key, None)
+                return
+            try:
+                await self._copy_post_content(group_id, flow["refs"])
+                entity = await self._resolve_channel(link)
+                title = str(getattr(entity, "title", None) or "کانال ثبت‌شده")
+            except Exception:
+                await event.reply("❌ پیش‌نمایش ساخته نشد؛ پیام‌ها در کانال زمان‌بندی نشدند. دوباره تلاش کنید یا «لغو» بنویسید.")
+                return
+            flow["delay_seconds"] = delay
+            flow["send_at"] = time.time() + delay
+            flow["channel_link"] = link
+            flow["stage"] = "confirm"
+            timing = "همین الان" if delay == 0 else f"{self._duration_label(delay)} دیگر"
+            await event.reply(
+                f"📋 پیش‌نمایش بالا برای کانال «{title}» است.\nزمان ارسال: {timing}\n"
+                "برای نهایی‌کردن و زمان‌بندی بنویسید «تایید»؛ برای لغو «لغو» را بفرستید."
+            )
+            return
+        if action == "post_confirm":
+            if flow.get("stage") != "confirm":
+                await event.reply("ابتدا محتوا و زمان پست را مشخص کنید.")
+                return
+            post_id = uuid.uuid4().hex
+            try:
+                archived_refs = await self._archive_post_refs(flow["refs"])
+            except Exception:
+                await event.reply("❌ ذخیرهٔ دائمی محتوا انجام نشد؛ پست زمان‌بندی نشد. دوباره تایید کنید یا «لغو» بزنید.")
+                return
+            post = {
+                "group_id": group_id,
+                "sender_id": sender_id,
+                "channel_link": flow["channel_link"],
+                "refs": archived_refs,
+                "send_at": float(flow["send_at"]),
+                "status": "scheduled",
+            }
+            await self.registry.put_scheduled_post(post_id, post)
+            self.post_flows.pop(key, None)
+            self._arm_scheduled_post(post_id, post)
+            warning = " بخشی از محتوا فقط از پیام اصلی خوانده می‌شود؛ آن پیام‌ها را حذف نکنید." if any(not ref.get("archived") for ref in archived_refs) else ""
+            if int(flow["delay_seconds"]) == 0:
+                await event.reply("✅ پست تایید شد؛ انتشار در کانال شروع شد." + warning)
+            else:
+                await event.reply(f"✅ پست تایید شد و برای {self._duration_label(int(flow['delay_seconds']))} دیگر زمان‌بندی شد." + warning)
+            return
+
+    @staticmethod
+    def _duration_label(seconds: int) -> str:
+        hours, rest = divmod(max(0, seconds), 3600)
+        minutes, seconds = divmod(rest, 60)
+        parts = []
+        if hours:
+            parts.append(f"{hours} ساعت")
+        if minutes:
+            parts.append(f"{minutes} دقیقه")
+        if seconds or not parts:
+            parts.append(f"{seconds} ثانیه")
+        return " و ".join(parts).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+    async def _send_help(self, event: Any) -> None:
+        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
+
+        lines = [
+            "🛰برای گذاشتن پست خودکار در کانال بنویسید",
+            "پست خودکار",
+            "محتوا را در همان گروه مدیریتی بفرستید؛ متن، عکس، ویدیو، موسیقی، فایل و پیام‌های ترکیبی پذیرفته می‌شود.",
+            "اگر چند پیام پشت‌سرهم دارید، همه را به ترتیب بفرستید و در پایان بنویسید: پایان محتوا",
+            "زمان را با واحد وارد کنید؛ مثل ۱ ساعت، ۲۰ دقیقه یا ۳۰ ثانیه. قالب ۱:۲۰ یعنی ۱ دقیقه و ۲۰ ثانیه؛ ۱:۰۰:۲۰ یعنی ۱ ساعت و ۲۰ ثانیه.",
+            "برای ارسال فوری بنویسید: الان",
+            "ربات پیش‌نمایش محتوا را در گروه نشان می‌دهد. پس از بازبینی، برای ارسال/زمان‌بندی بنویسید: تایید؛ برای لغو بنویسید: لغو",
+            "برای زمان‌بندی، برنامه باید روشن و متصل بماند؛ اگر خاموش باشد، پست پس از اجرای دوباره و با تأخیر ارسال می‌شود.",
+        ]
+        text = "\n".join(lines)
+        bold_header = MessageEntityBold(offset=0, length=self._utf16_length(lines[0]))
+        command_offset = self._utf16_length(lines[0]) + 1
+        entities = [
+            bold_header,
+            MessageEntityBlockquote(offset=command_offset, length=self._utf16_length(lines[1])),
+            MessageEntityBold(offset=command_offset, length=self._utf16_length(lines[1])),
+        ]
+        await event.reply(text, formatting_entities=entities)
+
+    async def _archive_post_refs(self, refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        messages = await self._load_post_messages(refs)
+        archived_refs = []
+        for original, message in zip(refs, messages):
+            ref = dict(original)
+            try:
+                copied = await self.client.send_message("me", message)
+                if isinstance(copied, (list, tuple)):
+                    copied = copied[0] if copied else None
+                copied_id = getattr(copied, "id", None)
+                if copied_id is not None:
+                    ref["chat_id"], ref["message_id"], ref["archived"] = "me", int(copied_id), True
+                else:
+                    ref["archived"] = False
+            except Exception:
+                ref["archived"] = False
+            archived_refs.append(ref)
+        return archived_refs
+
+    async def _load_post_messages(self, refs: list[dict[str, Any]]) -> list[Any]:
+        messages = []
+        for ref in refs:
+            message = await self.client.get_messages(ref.get("chat_id"), ids=ref.get("message_id"))
+            if isinstance(message, (list, tuple)):
+                message = message[0] if message else None
+            if message is None:
+                raise ValueError("source message unavailable")
+            messages.append(message)
+        return messages
+
+    async def _copy_post_content(self, target: Any, refs: list[dict[str, Any]]) -> None:
+        messages = await self._load_post_messages(refs)
+        index = 0
+        while index < len(messages):
+            album_id = refs[index].get("album_id")
+            if album_id is not None and getattr(messages[index], "media", None) is not None:
+                end = index + 1
+                while (
+                    end < len(messages)
+                    and refs[end].get("album_id") == album_id
+                    and getattr(messages[end], "media", None) is not None
+                ):
+                    end += 1
+                if end - index > 1:
+                    batch = messages[index:end]
+                    await self.client.send_file(
+                        target,
+                        [message.media for message in batch],
+                        caption=[getattr(message, "message", "") or "" for message in batch],
+                        formatting_entities=[getattr(message, "entities", None) or [] for message in batch],
+                        parse_mode=None,
+                    )
+                    index = end
+                    continue
+            await self.client.send_message(target, messages[index])
+            index += 1
+
+    async def _delete_post_sources(self, refs: list[dict[str, Any]]) -> None:
+        grouped: dict[str, list[int]] = {}
+        for ref in refs:
+            if ref.get("chat_id") == "me" and isinstance(ref.get("message_id"), int):
+                grouped.setdefault("me", []).append(ref["message_id"])
+        for chat, message_ids in grouped.items():
+            try:
+                await self.client.delete_messages(chat, message_ids)
+            except Exception:
+                pass
+
+    async def _publish_worker(self) -> None:
+        while True:
+            post_id = await self.publish_queue.get()
+            post = (await self.registry.scheduled_posts()).get(post_id)
+            try:
+                if not post or post.get("status") != "scheduled":
+                    continue
+                await self.registry.update_scheduled_post(post_id, status="sending")
+                entity = await self._resolve_channel(post["channel_link"])
+                await self._copy_post_content(entity, post["refs"])
+                await self.registry.delete_scheduled_post(post_id)
+                await self._delete_post_sources(post["refs"])
+                try:
+                    await self.client.send_message(post["group_id"], "✅ پست خودکار در کانال ارسال شد.")
+                except Exception:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if post:
+                    await self.registry.update_scheduled_post(post_id, status="failed", error="publish_failed")
+                    try:
+                        await self.client.send_message(
+                            post["group_id"],
+                            "❌ ارسال پست خودکار کامل نشد. برای جلوگیری از ارسال تکراری، ارسال خودکار دوباره امتحان نمی‌شود.",
+                        )
+                    except Exception:
+                        pass
+            finally:
+                self.publish_queue.task_done()
+
     async def _send_message(self, event: Any, group_id: int, text: str) -> None:
         record = await self.registry.group(group_id)
         link = record.get("channel")
@@ -436,9 +748,9 @@ async def run() -> None:
     # Never fall back to any generic/other bot session variable.
     api_id, api_hash = os.getenv("FOXCHANEL_API_ID"), os.getenv("FOXCHANEL_API_HASH")
     if api_id and api_hash:
-        client = SoroushClient(StringSession(session_string), int(api_id), api_hash, sequential_updates=False)
+        client = SoroushClient(StringSession(session_string), int(api_id), api_hash, sequential_updates=True)
     else:
-        client = SoroushClient(StringSession(session_string), sequential_updates=False)
+        client = SoroushClient(StringSession(session_string), sequential_updates=True)
     logging.getLogger("splusthon").setLevel(logging.WARNING)
     app = FoxChanel(client, load_owner_id())
     try:

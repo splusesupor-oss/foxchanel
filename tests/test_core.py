@@ -11,6 +11,7 @@ from foxchanel.core import (
     is_authorized,
     normalize_channel_link,
     parse_command,
+    parse_delay_seconds,
 )
 
 
@@ -47,6 +48,8 @@ class FakeClient:
         self.sent = []
         self.sent_files = []
         self.saved_messages = {}
+        self.copied_messages = {}
+        self.copy_id = 800
 
     async def get_entity(self, target):
         return SimpleNamespace(title=target)
@@ -60,7 +63,7 @@ class FakeClient:
         return SimpleNamespace(chat=SimpleNamespace(title="کانال آزمایشی"))
 
     async def get_messages(self, entity, ids):
-        return self.saved_messages.get((str(entity), ids))
+        return self.saved_messages.get((str(entity), ids)) or self.copied_messages.get((str(entity), ids))
 
     async def send_file(self, entity, media, **kwargs):
         self.sent_files.append((entity, media, kwargs))
@@ -71,7 +74,25 @@ class FakeClient:
         return SimpleNamespace(id=502)
 
     async def send_message(self, entity, text):
+        if entity == "me":
+            self.copy_id += 1
+            copied = SimpleNamespace(
+                id=self.copy_id,
+                raw_text=getattr(text, "raw_text", str(text)),
+                message=getattr(text, "message", str(text)),
+                media=getattr(text, "media", None),
+                photo=getattr(text, "photo", None),
+                entities=getattr(text, "entities", []),
+                grouped_id=getattr(text, "grouped_id", None),
+            )
+            self.copied_messages[("me", self.copy_id)] = copied
+            return copied
         self.sent.append((entity, text))
+
+    async def delete_messages(self, entity, ids):
+        for message_id in ids:
+            self.saved_messages.pop((str(entity), message_id), None)
+            self.copied_messages.pop((str(entity), message_id), None)
 
 
 class CoreTests(unittest.TestCase):
@@ -86,6 +107,13 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_command("ارسال پیام سلام"), ("send", "سلام"))
         self.assertIsNone(parse_command("ارسال پیام   "))
         self.assertIsNone(parse_command("سلام"))
+
+    def test_delay_parser(self):
+        self.assertEqual(parse_delay_seconds("الان"), 0)
+        self.assertEqual(parse_delay_seconds("۱ ساعت و ۲۰ ثانیه"), 3620)
+        self.assertEqual(parse_delay_seconds("1:20"), 80)
+        self.assertEqual(parse_delay_seconds("1:00:20"), 3620)
+        self.assertIsNone(parse_delay_seconds("1:90"))
 
     def test_link_validation(self):
         self.assertEqual(normalize_channel_link("@test_channel"), ("public", "test_channel"))
@@ -114,6 +142,10 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             await registry.set_owner(-10, 2468)
             await registry.set_channel(-10, "@test_channel")
             await registry.set_command_photo("فعال سازی", {"chat_id": "me", "message_id": 77})
+            await registry.put_scheduled_post(
+                "post-1",
+                {"status": "scheduled", "send_at": 123.0, "refs": [{"chat_id": "me", "message_id": 78}]},
+            )
             other = Registry(path)
             await other.load()
             row = await other.group(-10)
@@ -123,6 +155,7 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 await other.command_photo("فعال سازی"),
                 {"chat_id": "me", "message_id": 77},
             )
+            self.assertEqual((await other.scheduled_posts())["post-1"]["status"], "scheduled")
 
     async def test_first_acceptance_flow_with_fake_client(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -187,6 +220,67 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.sent_files[-1][0], response.chat_id)
                 self.assertEqual(client.sent_files[-1][2]["caption"], "قالب کپشن")
                 self.assertFalse(response.replies)
+            finally:
+                await app.close()
+
+    async def test_help_uses_bold_intro_and_bold_blockquote_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FoxChanel(FakeClient(), global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            event = FakeEvent("راهنما")
+            await app._send_help(event)
+            lines = event.replies[0].splitlines()
+            self.assertEqual(lines[0], "🛰برای گذاشتن پست خودکار در کانال بنویسید")
+            self.assertEqual(lines[1], "پست خودکار")
+            entities = event.reply_entities[0]
+            self.assertEqual(len(entities), 3)
+            self.assertEqual(type(entities[0]).__name__, "MessageEntityBold")
+            self.assertEqual(type(entities[1]).__name__, "MessageEntityBlockquote")
+            self.assertEqual(type(entities[2]).__name__, "MessageEntityBold")
+
+    async def test_autopost_preview_confirm_and_immediate_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@test_channel")
+                start = FakeEvent("پست خودکار")
+                await app.on_message(start)
+                await app.queues["post"].join()
+
+                content_msg = SimpleNamespace(
+                    id=100, raw_text="متن نمونه با قالب", message="متن نمونه با قالب",
+                    media=None, photo=None, entities=["bold"], grouped_id=None,
+                )
+                content = FakeEvent("متن نمونه با قالب", message=content_msg)
+                client.copied_messages[(str(content.chat_id), content_msg.id)] = content_msg
+                await app.on_message(content)
+                await app.queues["post"].join()
+
+                finish = FakeEvent("پایان محتوا")
+                await app.on_message(finish)
+                await app.queues["post"].join()
+
+                now = FakeEvent("الان")
+                await app.on_message(now)
+                await app.queues["post"].join()
+                self.assertEqual(app.post_flows[(-10001, 37858988)]["stage"], "confirm")
+                self.assertTrue(any("پیش‌نمایش" in text for text in now.replies))
+
+                confirm = FakeEvent("تایید")
+                await app.on_message(confirm)
+                await app.queues["post"].join()
+                tasks = list(app.schedule_tasks.values())
+                if tasks:
+                    await asyncio.gather(*tasks)
+                await asyncio.wait_for(app.publish_queue.join(), timeout=2)
+                self.assertFalse(await app.registry.scheduled_posts())
+                self.assertTrue(any(
+                    getattr(peer, "title", None) == "test_channel"
+                    and getattr(payload, "message", None) == "متن نمونه با قالب"
+                    and getattr(payload, "entities", None) == ["bold"]
+                    for peer, payload in client.sent
+                ))
             finally:
                 await app.close()
 

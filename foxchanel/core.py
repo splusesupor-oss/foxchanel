@@ -17,6 +17,11 @@ SEND_PREFIX = "ارسال پیام "
 PHOTO_SETUP_PREFIX = "تنظیم عکس "
 PHOTO_RESET_PREFIX = "لغو عکس "
 PHOTO_CANCEL = "لغو تنظیم عکس"
+AUTO_POST = "پست خودکار"
+POST_FINISH = "پایان محتوا"
+POST_CONFIRM = "تایید"
+POST_CANCEL = "لغو"
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
 def normalize_command_text(text: str) -> str:
@@ -36,6 +41,16 @@ def parse_command(text: str) -> tuple[str, str] | None:
         return "activate", ""
     if text == PHOTO_CANCEL:
         return "photo_cancel", ""
+    if text == AUTO_POST:
+        return "post_start", ""
+    if text == POST_FINISH:
+        return "post_finish", ""
+    if text in {POST_CONFIRM, "تأیید"}:
+        return "post_confirm", ""
+    if text == POST_CANCEL:
+        return "post_cancel", ""
+    if text == "راهنما":
+        return "help", ""
     if text.startswith(PHOTO_SETUP_PREFIX):
         command = normalize_command_text(text[len(PHOTO_SETUP_PREFIX):])
         return ("photo_setup", command) if command else None
@@ -49,6 +64,45 @@ def parse_command(text: str) -> tuple[str, str] | None:
         value = text[len(SEND_PREFIX):]
         return ("send", value) if value.strip() else None
     return None
+
+
+def parse_delay_seconds(value: str) -> int | None:
+    """Parse Persian/English durations; M:SS and H:MM:SS are supported."""
+    text = normalize_command_text(value).translate(_DIGIT_TRANSLATION).lower()
+    if text in {"الان", "همین الان"}:
+        return 0
+    if re.fullmatch(r"\d+(?::\d+){1,2}", text):
+        parts = [int(part) for part in text.split(":")]
+        if len(parts) == 2:
+            minutes, seconds = parts
+            if seconds >= 60:
+                return None
+            total = minutes * 60 + seconds
+        else:
+            hours, minutes, seconds = parts
+            if minutes >= 60 or seconds >= 60:
+                return None
+            total = hours * 3600 + minutes * 60 + seconds
+        return total if 0 < total <= 31_536_000 else None
+
+    unit_pattern = re.compile(r"(\d+)\s*(ساعته|ساعت|دقایق|دقیقه|ثانیه)")
+    matches = list(unit_pattern.finditer(text))
+    if not matches:
+        return None
+    residual = unit_pattern.sub("", text)
+    if re.sub(r"[\s،,و]+", "", residual):
+        return None
+    total = 0
+    for match in matches:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if unit in {"ساعت", "ساعته"}:
+            total += amount * 3600
+        elif unit in {"دقیقه", "دقایق"}:
+            total += amount * 60
+        else:
+            total += amount
+    return total if 0 < total <= 31_536_000 else None
 
 
 def normalize_channel_link(value: str) -> tuple[str, str]:
@@ -100,7 +154,7 @@ class Registry:
     def __init__(self, path: Path):
         self.path = path
         self.lock = asyncio.Lock()
-        self.data: dict[str, Any] = {"groups": {}, "command_photos": {}}
+        self.data: dict[str, Any] = {"groups": {}, "command_photos": {}, "scheduled_posts": {}}
 
     async def load(self) -> None:
         async with self.lock:
@@ -110,6 +164,8 @@ class Registry:
                     self.data = value
                     if not isinstance(self.data.get("command_photos"), dict):
                         self.data["command_photos"] = {}
+                    if not isinstance(self.data.get("scheduled_posts"), dict):
+                        self.data["scheduled_posts"] = {}
             except FileNotFoundError:
                 pass
             except (OSError, json.JSONDecodeError):
@@ -153,6 +209,33 @@ class Registry:
             if removed:
                 await self._save_locked()
             return removed
+
+    async def put_scheduled_post(self, post_id: str, post: dict[str, Any]) -> None:
+        async with self.lock:
+            self.data.setdefault("scheduled_posts", {})[str(post_id)] = dict(post)
+            await self._save_locked()
+
+    async def scheduled_posts(self) -> dict[str, dict[str, Any]]:
+        async with self.lock:
+            return {
+                str(key): dict(value)
+                for key, value in self.data.setdefault("scheduled_posts", {}).items()
+                if isinstance(value, dict)
+            }
+
+    async def update_scheduled_post(self, post_id: str, **changes: Any) -> None:
+        async with self.lock:
+            post = self.data.setdefault("scheduled_posts", {}).get(str(post_id))
+            if isinstance(post, dict):
+                post.update(changes)
+                await self._save_locked()
+
+    async def delete_scheduled_post(self, post_id: str) -> dict[str, Any] | None:
+        async with self.lock:
+            post = self.data.setdefault("scheduled_posts", {}).pop(str(post_id), None)
+            if post is not None:
+                await self._save_locked()
+            return dict(post) if isinstance(post, dict) else None
 
     async def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
