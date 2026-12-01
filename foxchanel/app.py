@@ -72,6 +72,7 @@ class FoxChanel:
         self.channel_cache: dict[str, Any] = {}
         self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
         self.post_flows: dict[tuple[int, int], dict[str, Any]] = {}
+        self.content_finalize_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.schedule_tasks: dict[str, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
 
@@ -94,13 +95,14 @@ class FoxChanel:
                     pass
 
     async def close(self) -> None:
-        for task in (*self.workers, *self.schedule_tasks.values()):
+        for task in (*self.workers, *self.schedule_tasks.values(), *self.content_finalize_tasks.values()):
             task.cancel()
-        tasks = [*self.workers, *self.schedule_tasks.values()]
+        tasks = [*self.workers, *self.schedule_tasks.values(), *self.content_finalize_tasks.values()]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.workers.clear()
         self.schedule_tasks.clear()
+        self.content_finalize_tasks.clear()
 
     def _arm_scheduled_post(self, post_id: str, post: dict[str, Any]) -> None:
         if post_id in self.schedule_tasks:
@@ -156,6 +158,9 @@ class FoxChanel:
         post_pending = self.post_flows.get(session_key) if session_key else None
         if post_pending and time.monotonic() - post_pending.get("created", 0) > POST_FLOW_TTL:
             self.post_flows.pop(session_key, None)
+            finalize_task = self.content_finalize_tasks.pop(session_key, None)
+            if finalize_task:
+                finalize_task.cancel()
             post_pending = None
         if post_pending:
             stage = post_pending.get("stage")
@@ -167,7 +172,13 @@ class FoxChanel:
                 else:
                     parsed = ("post_content", "")
             elif stage == "time":
-                parsed = ("post_cancel", "") if normalized == "لغو" else ("post_time", raw_text)
+                if normalized == "لغو":
+                    parsed = ("post_cancel", "")
+                elif parse_delay_seconds(raw_text) is not None:
+                    parsed = ("post_time", raw_text)
+                else:
+                    post_pending["stage"] = "content"
+                    parsed = ("post_content", "")
             elif stage == "confirm":
                 if normalized in {"تایید", "تأیید"}:
                     parsed = ("post_confirm", "")
@@ -499,13 +510,17 @@ class FoxChanel:
                 await event.reply("ابتدا کانال این گروه را با «ثبت کانال [لینک]» یا ریپلای و «فعال سازی» ثبت کنید.")
                 return
             self.post_flows[key] = {"stage": "content", "refs": [], "created": time.monotonic()}
-            await event.reply("محتوای پست را همین‌جا بفرستید؛ متن، عکس، ویدیو، موسیقی و پیام‌های ترکیبی پذیرفته می‌شوند. برای پایان بنویسید «پایان محتوا».")
+            text, entities = self._post_content_prompt()
+            await event.reply(text, formatting_entities=entities)
             return
         if action == "post_cancel":
             if not flow:
                 await event.reply("پست در حال تنظیمی ندارید.")
                 return
             self.post_flows.pop(key, None)
+            finalize_task = self.content_finalize_tasks.pop(key, None)
+            if finalize_task:
+                finalize_task.cancel()
             await self._delete_post_sources(flow.get("refs", []))
             await event.reply("✅ پیش‌نویس پست لغو شد و هیچ پستی ارسال نمی‌شود.")
             return
@@ -528,14 +543,13 @@ class FoxChanel:
                 "message_id": int(message_id),
                 "album_id": getattr(message, "grouped_id", None),
             })
-            await event.reply(f"✅ بخش {len(flow['refs'])} دریافت شد؛ ادامه دهید یا «پایان محتوا» بنویسید.")
+            self._arm_post_content_finalize(key, group_id)
             return
         if action == "post_finish":
             if flow.get("stage") != "content" or not flow.get("refs"):
                 await event.reply("هنوز محتوایی دریافت نشده؛ ابتدا متن یا رسانه بفرستید.")
                 return
-            flow["stage"] = "time"
-            await event.reply("چند ساعت، دقیقه یا ثانیهٔ دیگر ارسال شود؟ نمونه: «۱ ساعت»، «۱:۲۰» (۱ دقیقه و ۲۰ ثانیه)، «۱:۰۰:۲۰» (۱ ساعت و ۲۰ ثانیه). برای ارسال فوری بنویسید «الان».")
+            await self._ask_post_time(event, key, flow)
             return
         if action == "post_time":
             if flow.get("stage") != "time":
@@ -607,6 +621,61 @@ class FoxChanel:
         if seconds or not parts:
             parts.append(f"{seconds} ثانیه")
         return " و ".join(parts).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+    def _quoted_template(self, header: str, body: str) -> tuple[str, list[Any]]:
+        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
+
+        text = f"{header}\n{body}"
+        entities = [
+            MessageEntityBlockquote(offset=0, length=self._utf16_length(header)),
+            MessageEntityBold(offset=0, length=self._utf16_length(text)),
+        ]
+        return text, entities
+
+    def _post_content_prompt(self) -> tuple[str, list[Any]]:
+        return self._quoted_template(
+            "پست خودکار 🎯",
+            "لطفا متن ؛ فیلم ؛ گیف و .. رو همراه کپشن یا بدون کپشن ارسال کنید تا در کانال منتشر کنم",
+        )
+
+    def _post_time_prompt(self) -> tuple[str, list[Any]]:
+        return self._quoted_template(
+            "در چه ساعت / دقیقه / ثانیه به کانال ارسال شود ؟ مثال دستوری",
+            "۱ ساعت\n۱ دقیقه\n۳ ثانیه\n\nاگر میخواهید همین حالا ارسال شود بنویسید «الان»",
+        )
+
+    def _arm_post_content_finalize(self, key: tuple[int, int], group_id: int) -> None:
+        previous = self.content_finalize_tasks.pop(key, None)
+        if previous:
+            previous.cancel()
+
+        async def finalize_after_pause() -> None:
+            try:
+                await asyncio.sleep(1.5)
+                flow = self.post_flows.get(key)
+                if flow and flow.get("stage") == "content" and flow.get("refs"):
+                    flow["stage"] = "time"
+                    text, entities = self._post_time_prompt()
+                    await self.client.send_message(group_id, text, formatting_entities=entities)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if self.content_finalize_tasks.get(key) is asyncio.current_task():
+                    self.content_finalize_tasks.pop(key, None)
+
+        self.content_finalize_tasks[key] = asyncio.create_task(
+            finalize_after_pause(), name=f"foxchanel-post-prompt-{group_id}"
+        )
+
+    async def _ask_post_time(self, event: Any, key: tuple[int, int], flow: dict[str, Any]) -> None:
+        task = self.content_finalize_tasks.pop(key, None)
+        if task:
+            task.cancel()
+        flow["stage"] = "time"
+        text, entities = self._post_time_prompt()
+        await event.reply(text, formatting_entities=entities)
 
     async def _send_help(self, event: Any) -> None:
         from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold

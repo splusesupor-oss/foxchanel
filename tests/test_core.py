@@ -73,7 +73,7 @@ class FakeClient:
             return message
         return SimpleNamespace(id=502)
 
-    async def send_message(self, entity, text):
+    async def send_message(self, entity, text, **kwargs):
         if entity == "me":
             self.copy_id += 1
             copied = SimpleNamespace(
@@ -249,6 +249,11 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 start = FakeEvent("پست خودکار")
                 await app.on_message(start)
                 await app.queues["post"].join()
+                self.assertEqual(
+                    start.replies[0],
+                    "پست خودکار 🎯\nلطفا متن ؛ فیلم ؛ گیف و .. رو همراه کپشن یا بدون کپشن ارسال کنید تا در کانال منتشر کنم",
+                )
+                self.assertEqual(len(start.reply_entities[0]), 2)
 
                 content_msg = SimpleNamespace(
                     id=100, raw_text="متن نمونه با قالب", message="متن نمونه با قالب",
@@ -259,9 +264,14 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 await app.on_message(content)
                 await app.queues["post"].join()
 
-                finish = FakeEvent("پایان محتوا")
-                await app.on_message(finish)
-                await app.queues["post"].join()
+                finalize_task = app.content_finalize_tasks[(-10001, 37858988)]
+                await asyncio.wait_for(finalize_task, timeout=3)
+                expected_time_prompt = (
+                    "در چه ساعت / دقیقه / ثانیه به کانال ارسال شود ؟ مثال دستوری\n"
+                    "۱ ساعت\n۱ دقیقه\n۳ ثانیه\n\nاگر میخواهید همین حالا ارسال شود بنویسید «الان»"
+                )
+                self.assertEqual(app.post_flows[(-10001, 37858988)]["stage"], "time")
+                self.assertTrue(any(text == expected_time_prompt for _, text in client.sent))
 
                 now = FakeEvent("الان")
                 await app.on_message(now)
