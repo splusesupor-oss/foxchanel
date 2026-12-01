@@ -14,6 +14,13 @@ from urllib.parse import urlparse
 OWNER_COMMAND = "ثبت مالک"
 CHANNEL_PREFIX = "ثبت کانال "
 SEND_PREFIX = "ارسال پیام "
+PHOTO_SETUP_PREFIX = "تنظیم عکس "
+PHOTO_RESET_PREFIX = "لغو عکس "
+PHOTO_CANCEL = "لغو تنظیم عکس"
+
+
+def normalize_command_text(text: str) -> str:
+    return " ".join(str(text or "").replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک").split())
 
 
 class UserFacingError(Exception):
@@ -22,11 +29,19 @@ class UserFacingError(Exception):
 
 def parse_command(text: str) -> tuple[str, str] | None:
     """Return (kind, argument) for supported Persian group commands."""
-    text = (text or "").strip()
+    text = normalize_command_text(text)
     if text == OWNER_COMMAND:
         return "owner", ""
     if text in {"فعال سازی", "فعال‌سازی"}:
         return "activate", ""
+    if text == PHOTO_CANCEL:
+        return "photo_cancel", ""
+    if text.startswith(PHOTO_SETUP_PREFIX):
+        command = normalize_command_text(text[len(PHOTO_SETUP_PREFIX):])
+        return ("photo_setup", command) if command else None
+    if text.startswith(PHOTO_RESET_PREFIX):
+        command = normalize_command_text(text[len(PHOTO_RESET_PREFIX):])
+        return ("photo_reset", command) if command else None
     if text.startswith(CHANNEL_PREFIX):
         value = text[len(CHANNEL_PREFIX):].strip()
         return ("channel", value) if value else None
@@ -85,7 +100,7 @@ class Registry:
     def __init__(self, path: Path):
         self.path = path
         self.lock = asyncio.Lock()
-        self.data: dict[str, Any] = {"groups": {}}
+        self.data: dict[str, Any] = {"groups": {}, "command_photos": {}}
 
     async def load(self) -> None:
         async with self.lock:
@@ -93,6 +108,8 @@ class Registry:
                 value = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(value, dict) and isinstance(value.get("groups"), dict):
                     self.data = value
+                    if not isinstance(self.data.get("command_photos"), dict):
+                        self.data["command_photos"] = {}
             except FileNotFoundError:
                 pass
             except (OSError, json.JSONDecodeError):
@@ -116,6 +133,26 @@ class Registry:
             row["channel"] = link
             row.setdefault("owners", [])
             await self._save_locked()
+
+    async def command_photo(self, command: str) -> dict[str, Any] | None:
+        key = normalize_command_text(command)
+        async with self.lock:
+            entry = self.data.get("command_photos", {}).get(key)
+            return dict(entry) if isinstance(entry, dict) else None
+
+    async def set_command_photo(self, command: str, source: dict[str, Any]) -> None:
+        key = normalize_command_text(command)
+        async with self.lock:
+            self.data.setdefault("command_photos", {})[key] = dict(source)
+            await self._save_locked()
+
+    async def delete_command_photo(self, command: str) -> bool:
+        key = normalize_command_text(command)
+        async with self.lock:
+            removed = self.data.setdefault("command_photos", {}).pop(key, None) is not None
+            if removed:
+                await self._save_locked()
+            return removed
 
     async def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

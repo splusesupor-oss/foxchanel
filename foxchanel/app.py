@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,15 @@ from .core import (
     channel_link_from_text,
     is_authorized,
     normalize_channel_link,
+    normalize_command_text,
     parse_command,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = Path(os.getenv("FOXCHANEL_STATE_PATH", str(ROOT / "data" / "state.json")))
 OWNER_CONFIG = ROOT / "config" / "owner.json"
+PHOTO_SESSION_TTL = 900
+PHOTO_COMMANDS = {"فعال سازی": "فعال سازی", "فعال‌سازی": "فعال سازی", "ثبت مالک": "ثبت مالک"}
 
 
 def load_local_env() -> None:
@@ -58,8 +62,10 @@ class FoxChanel:
             "owner": asyncio.Queue(maxsize=32),
             "channel": asyncio.Queue(maxsize=32),
             "send": asyncio.Queue(maxsize=32),
+            "photo": asyncio.Queue(maxsize=16),
         }
         self.channel_cache: dict[str, Any] = {}
+        self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
         self.workers: list[asyncio.Task] = []
 
     async def start(self) -> None:
@@ -74,7 +80,37 @@ class FoxChanel:
             await asyncio.gather(*self.workers, return_exceptions=True)
 
     async def on_message(self, event: Any) -> None:
-        parsed = parse_command(getattr(event, "raw_text", "") or "")
+        raw_text = getattr(event, "raw_text", "") or ""
+        parsed = parse_command(raw_text)
+        group_id = getattr(event, "chat_id", None)
+        sender_id = getattr(event, "sender_id", None)
+        if group_id is None or getattr(event, "is_private", False):
+            if parsed:
+                await event.reply("این فرمان فقط در گروه مدیریتی قابل استفاده است.")
+            return
+        try:
+            group_id = int(group_id)
+            sender_id = int(sender_id) if sender_id is not None else None
+        except (TypeError, ValueError):
+            if parsed:
+                await event.reply("شناسهٔ گروه یا فرستنده قابل تشخیص نیست.")
+            return
+
+        session_key = (group_id, sender_id) if sender_id is not None else None
+        pending = self.photo_sessions.get(session_key) if session_key else None
+        if pending and time.monotonic() - pending[1] > PHOTO_SESSION_TTL:
+            self.photo_sessions.pop(session_key, None)
+            pending = None
+        if pending and sender_id == self.global_owner_id:
+            normalized = normalize_command_text(raw_text)
+            if normalized == "لغو تنظیم عکس":
+                parsed = ("photo_cancel", "")
+            elif self._is_photo_message(getattr(event, "message", None)):
+                parsed = ("photo_capture", pending[0])
+            elif parsed is None:
+                await event.reply("لطفاً عکس را ارسال کنید یا «لغو تنظیم عکس» بنویسید.")
+                return
+
         if not parsed:
             return
         kind, argument = parsed
@@ -88,31 +124,36 @@ class FoxChanel:
             except UserFacingError as error:
                 await event.reply(str(error))
                 return
-        group_id = getattr(event, "chat_id", None)
-        sender_id = getattr(event, "sender_id", None)
-        if group_id is None or getattr(event, "is_private", False):
-            await event.reply("این فرمان فقط در گروه مدیریتی قابل استفاده است.")
-            return
-        try:
-            group_id, sender_id = int(group_id), int(sender_id) if sender_id is not None else None
-        except (TypeError, ValueError):
-            await event.reply("شناسهٔ گروه یا فرستنده قابل تشخیص نیست.")
-            return
 
-        record = await self.registry.group(group_id)
-        owners = [int(x) for x in record.get("owners", [])]
-        if kind == "owner":
+        if kind.startswith("photo_"):
             if sender_id != self.global_owner_id:
-                await event.reply("فقط مالک سراسری می‌تواند مالک گروه را ثبت کند.")
+                await event.reply("فقط مالک سراسری می‌تواند عکس دستورات را تنظیم کند.")
                 return
-        elif not is_authorized(self.global_owner_id, owners, sender_id):
-            return
+            queue_name = "photo"
+        else:
+            record = await self.registry.group(group_id)
+            owners = [int(x) for x in record.get("owners", [])]
+            if kind == "owner":
+                if sender_id != self.global_owner_id:
+                    await event.reply("فقط مالک سراسری می‌تواند مالک گروه را ثبت کند.")
+                    return
+            elif not is_authorized(self.global_owner_id, owners, sender_id):
+                return
+            queue_name = kind
 
-        queue = self.queues[kind]
+        queue = self.queues[queue_name]
+        queued_argument = (kind, argument) if queue_name == "photo" else argument
         try:
-            queue.put_nowait((event, group_id, sender_id, argument))
+            queue.put_nowait((event, group_id, sender_id, queued_argument))
         except asyncio.QueueFull:
             await event.reply("صف این دسته از فرمان‌ها موقتاً پر است؛ کمی بعد دوباره تلاش کنید.")
+
+    @staticmethod
+    def _is_photo_message(message: Any) -> bool:
+        if message is None:
+            return False
+        media = getattr(message, "media", None)
+        return getattr(message, "photo", None) is not None or type(media).__name__ == "MessageMediaPhoto"
 
     async def _worker(self, kind: str, queue: asyncio.Queue) -> None:
         while True:
@@ -122,6 +163,9 @@ class FoxChanel:
                     await self._register_owner(event, group_id)
                 elif kind == "channel":
                     await self._register_channel(event, group_id, argument)
+                elif kind == "photo":
+                    action, value = argument
+                    await self._handle_photo_action(event, group_id, sender_id, action, value)
                 else:
                     await self._send_message(event, group_id, argument)
             except asyncio.CancelledError:
@@ -198,7 +242,7 @@ class FoxChanel:
             f"◓ نام کانال: {channel_title}",
             f"◓ نام گروه: {await self._group_title(event)}",
         ]
-        await event.reply("\n".join(lines))
+        await self._reply_with_command_photo(event, "ثبت مالک", "\n".join(lines))
 
     async def _channel_admin_info(self, entity: Any) -> tuple[str, list[str]]:
         from splusthon.tl import functions, types
@@ -281,7 +325,91 @@ class FoxChanel:
         ]
         text = "\n".join(lines)
         entities = self._blockquote_entities(text, {"مالک کانال", "ادمین های کانال"})
-        await event.reply(text, formatting_entities=entities)
+        await self._reply_with_command_photo(event, "فعال سازی", text, entities)
+
+    async def _handle_photo_action(
+        self, event: Any, group_id: int, sender_id: int, action: str, value: str
+    ) -> None:
+        key = (group_id, sender_id)
+        command = PHOTO_COMMANDS.get(normalize_command_text(value))
+        if action == "photo_setup":
+            if command is None:
+                await event.reply("دستور عکس معتبر نیست؛ نمونه: تنظیم عکس فعال سازی یا تنظیم عکس ثبت مالک")
+                return
+            self.photo_sessions[key] = (command, time.monotonic())
+            await event.reply(f"🖼 عکسِ دستور «{command}» را همین‌جا بفرستید؛ کپشن عکس نادیده گرفته می‌شود.")
+            return
+        if action == "photo_cancel":
+            if self.photo_sessions.pop(key, None) is None:
+                await event.reply("تنظیم عکسی در انتظار نیست.")
+            else:
+                await event.reply("✅ تنظیم عکس لغو شد.")
+            return
+        if action == "photo_reset":
+            if command is None:
+                await event.reply("دستور عکس معتبر نیست؛ نمونه: لغو عکس فعال سازی")
+                return
+            removed = await self.registry.delete_command_photo(command)
+            await event.reply(
+                f"✅ عکس دستور «{command}» حذف شد." if removed
+                else f"برای دستور «{command}» عکسی ثبت نشده است."
+            )
+            return
+        if action == "photo_capture":
+            pending = self.photo_sessions.get(key)
+            if not pending or pending[0] != command:
+                return
+            if time.monotonic() - pending[1] > PHOTO_SESSION_TTL:
+                self.photo_sessions.pop(key, None)
+                await event.reply("⏱ زمان تنظیم عکس تمام شد؛ دوباره «تنظیم عکس فعال سازی» را بفرستید.")
+                return
+            message = getattr(event, "message", None)
+            media = getattr(message, "media", None) or getattr(message, "photo", None)
+            message_id = getattr(message, "id", None) or getattr(event, "id", None)
+            if not self._is_photo_message(message) or message_id is None:
+                await event.reply("❌ پیام عکس معتبر نیست؛ دوباره عکس را ارسال کنید.")
+                return
+            source = {"chat_id": group_id, "message_id": int(message_id)}
+            archived = False
+            try:
+                copied = await self.client.send_file("me", media, caption="")
+                if isinstance(copied, (list, tuple)):
+                    copied = copied[0] if copied else None
+                copied_id = getattr(copied, "id", None)
+                if copied_id is not None:
+                    source = {"chat_id": "me", "message_id": int(copied_id)}
+                    archived = True
+            except Exception:
+                pass
+            await self.registry.set_command_photo(command, source)
+            self.photo_sessions.pop(key, None)
+            status = "" if archived else " ⚠️ پیام اصلی عکس را حذف نکنید."
+            await event.reply(f"✅ عکس دستور «{command}» تنظیم شد.{status}")
+
+    async def _reply_with_command_photo(
+        self, event: Any, command: str, text: str, entities: list[Any] | None = None
+    ) -> None:
+        entry = await self.registry.command_photo(command)
+        if entry:
+            try:
+                message = await self.client.get_messages(
+                    entry.get("chat_id"), ids=entry.get("message_id")
+                )
+                media = getattr(message, "media", None) or getattr(message, "photo", None)
+                if message is not None and self._is_photo_message(message) and media is not None:
+                    reply_to = getattr(getattr(event, "message", None), "id", None)
+                    kwargs = {"caption": text, "formatting_entities": entities or []}
+                    if reply_to is not None:
+                        kwargs["reply_to"] = reply_to
+                    await self.client.send_file(event.chat_id, media, **kwargs)
+                    return
+            except Exception:
+                # If the saved reference is stale, preserve the original text response.
+                pass
+        if entities:
+            await event.reply(text, formatting_entities=entities)
+        else:
+            await event.reply(text)
 
     async def _send_message(self, event: Any, group_id: int, text: str) -> None:
         record = await self.registry.group(group_id)
