@@ -229,8 +229,10 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             event = FakeEvent("راهنما")
             await app._send_help(event)
             lines = event.replies[0].splitlines()
-            self.assertEqual(lines[0], "🛰برای گذاشتن پست خودکار در کانال بنویسید")
-            self.assertEqual(lines[1], "پست خودکار")
+            self.assertEqual(
+                lines,
+                ["🛰برای گذاشتن پست خودکار در کانال بنویسید", "پست خودکار"],
+            )
             entities = event.reply_entities[0]
             self.assertEqual(len(entities), 3)
             self.assertEqual(type(entities[0]).__name__, "MessageEntityBold")
