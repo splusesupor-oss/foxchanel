@@ -50,6 +50,7 @@ class FakeClient:
         self.saved_messages = {}
         self.copied_messages = {}
         self.copy_id = 800
+        self.deleted = []
 
     async def get_entity(self, target):
         return SimpleNamespace(title=target)
@@ -71,7 +72,8 @@ class FakeClient:
             message = SimpleNamespace(id=501, media=media, photo=object())
             self.saved_messages[("me", 501)] = message
             return message
-        return SimpleNamespace(id=502)
+        message = SimpleNamespace(id=502)
+        return message
 
     async def send_message(self, entity, text, **kwargs):
         if entity == "me":
@@ -88,8 +90,11 @@ class FakeClient:
             self.copied_messages[("me", self.copy_id)] = copied
             return copied
         self.sent.append((entity, text))
+        self.copy_id += 1
+        return SimpleNamespace(id=self.copy_id)
 
     async def delete_messages(self, entity, ids):
+        self.deleted.append((entity, list(ids)))
         for message_id in ids:
             self.saved_messages.pop((str(entity), message_id), None)
             self.copied_messages.pop((str(entity), message_id), None)
@@ -99,6 +104,7 @@ class CoreTests(unittest.TestCase):
     def test_command_parser(self):
         self.assertEqual(parse_command("ثبت مالک"), ("owner", ""))
         self.assertEqual(parse_command("فعال سازی"), ("activate", ""))
+        self.assertEqual(parse_command("پست موقت"), ("post_temp_start", ""))
         self.assertEqual(parse_command("فعال‌سازی"), ("activate", ""))
         self.assertEqual(parse_command("تنظیم عکس فعال سازی"), ("photo_setup", "فعال سازی"))
         self.assertEqual(parse_command("لغو عکس ثبت مالک"), ("photo_reset", "ثبت مالک"))
@@ -299,6 +305,108 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                     and getattr(payload, "entities", None) == ["bold"]
                     for peer, payload in client.sent
                 ))
+            finally:
+                await app.close()
+
+    async def test_temporary_post_publishes_and_restart_schedules_channel_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            state_path = Path(tmp) / "state.json"
+            app = FoxChanel(client, global_owner_id=37858988, state_path=state_path)
+            await app.registry.load()
+            await app.registry.set_channel(-10001, "@test_channel")
+            start_event = FakeEvent("پست موقت")
+            await app._handle_post_action(start_event, -10001, 37858988, "post_temp_start", "")
+            self.assertEqual(app.post_flows[(-10001, 37858988)]["mode"], "temporary")
+            self.assertEqual(start_event.replies[0].splitlines()[0], "پست موقت")
+            time_prompt, _ = app._post_time_prompt("temporary")
+            self.assertIn("در چه زمانی پس از ارسال پاک شود؟", time_prompt)
+            source = SimpleNamespace(
+                id=111, raw_text="محتوای موقت", message="محتوای موقت", media=None,
+                photo=None, entities=[], grouped_id=None,
+            )
+            client.copied_messages[("-10001", 111)] = source
+            post = {
+                "group_id": -10001,
+                "sender_id": 37858988,
+                "channel_link": "@test_channel",
+                "refs": [{"chat_id": -10001, "message_id": 111, "album_id": None}],
+                "send_at": 0,
+                "status": "scheduled",
+                "temporary": True,
+                "retention_seconds": 60,
+            }
+            await app.registry.put_scheduled_post("temporary-1", post)
+            await app.start()
+            try:
+                await app.publish_queue.put("temporary-1")
+                await asyncio.wait_for(app.publish_queue.join(), timeout=2)
+                saved = (await app.registry.scheduled_posts())["temporary-1"]
+                self.assertEqual(saved["status"], "delete_scheduled")
+                self.assertEqual(len(saved["published_message_ids"]), 1)
+                self.assertGreaterEqual(saved["delete_at"], saved["sent_at"] + 59)
+                self.assertEqual(client.deleted, [])
+            finally:
+                await app.close()
+
+            # A fresh process restores due deletions into the delete worker, never the publisher.
+            await app.registry.update_scheduled_post("temporary-1", delete_at=0)
+            restarted = FoxChanel(client, global_owner_id=37858988, state_path=state_path)
+            await restarted.start()
+            try:
+                tasks = list(restarted.schedule_tasks.values())
+                if tasks:
+                    await asyncio.gather(*tasks)
+                await asyncio.wait_for(restarted.delete_queue.join(), timeout=2)
+                self.assertEqual(len(client.deleted), 1)
+                self.assertEqual(client.deleted[0][1], saved["published_message_ids"])
+                self.assertFalse(await restarted.registry.scheduled_posts())
+                self.assertIs(client.copied_messages[("-10001", 111)], source)
+            finally:
+                await restarted.close()
+
+    async def test_temporary_post_user_flow_asks_retention_and_confirms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@test_channel")
+                start = FakeEvent("پست موقت")
+                await app.on_message(start)
+                await app.queues["post"].join()
+                self.assertEqual(start.replies[0].splitlines()[0], "پست موقت")
+
+                content_msg = SimpleNamespace(
+                    id=222, raw_text="محتوای موقت", message="محتوای موقت", media=None,
+                    photo=None, entities=[], grouped_id=None,
+                )
+                client.copied_messages[("-10001", 222)] = content_msg
+                content = FakeEvent("محتوای موقت", message=content_msg)
+                await app.on_message(content)
+                await app.queues["post"].join()
+                await asyncio.wait_for(app.content_finalize_tasks[(-10001, 37858988)], timeout=3)
+                self.assertIn(
+                    "در چه زمانی پس از ارسال پاک شود؟",
+                    next(text for _, text in client.sent if "در چه زمانی پس از ارسال" in text),
+                )
+
+                duration = FakeEvent("۱ دقیقه")
+                await app.on_message(duration)
+                await app.queues["post"].join()
+                self.assertIn("پس از ارسال، پست ۱ دقیقه در کانال می‌ماند.", duration.replies[0])
+
+                confirm = FakeEvent("تایید")
+                await app.on_message(confirm)
+                await app.queues["post"].join()
+                self.assertIn("پس از ۱ دقیقه پاک می‌شود", confirm.replies[0])
+                tasks = list(app.schedule_tasks.values())
+                if tasks:
+                    await asyncio.gather(*tasks)
+                await asyncio.wait_for(app.publish_queue.join(), timeout=2)
+                persisted = await app.registry.scheduled_posts()
+                self.assertEqual(len(persisted), 1)
+                self.assertEqual(next(iter(persisted.values()))["status"], "delete_scheduled")
             finally:
                 await app.close()
 

@@ -69,6 +69,7 @@ class FoxChanel:
             "post": asyncio.Queue(maxsize=32),
         }
         self.publish_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+        self.delete_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.channel_cache: dict[str, Any] = {}
         self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
         self.post_flows: dict[tuple[int, int], dict[str, Any]] = {}
@@ -81,18 +82,36 @@ class FoxChanel:
         for kind, queue in self.queues.items():
             self.workers.append(asyncio.create_task(self._worker(kind, queue), name=f"foxchanel-{kind}"))
         self.workers.append(asyncio.create_task(self._publish_worker(), name="foxchanel-publisher"))
+        self.workers.append(asyncio.create_task(self._delete_worker(), name="foxchanel-temporary-deleter"))
         for post_id, post in (await self.registry.scheduled_posts()).items():
-            if post.get("status") == "scheduled":
+            if post.get("status") in {"scheduled", "delete_scheduled"}:
+                self._arm_scheduled_post(post_id, post)
+            elif post.get("status") == "deleting":
+                await self.registry.update_scheduled_post(post_id, status="delete_scheduled")
+                post["status"] = "delete_scheduled"
                 self._arm_scheduled_post(post_id, post)
             elif post.get("status") == "sending":
-                await self.registry.update_scheduled_post(post_id, status="failed", error="process_interrupted")
-                try:
-                    await self.client.send_message(
-                        post.get("group_id"),
-                        "⚠️ اجرای قبلی هنگام ارسال قطع شد؛ ممکن است پست کامل یا ناقص رسیده باشد. برای جلوگیری از تکرار، خودکار دوباره فرستاده نشد.",
+                if post.get("temporary") and post.get("published_message_ids"):
+                    sent_at = float(post.get("sent_at") or time.time())
+                    delete_at = max(time.time(), sent_at + max(1, int(post.get("retention_seconds") or 0)))
+                    await self.registry.update_scheduled_post(
+                        post_id,
+                        status="delete_scheduled",
+                        delete_at=delete_at,
+                        error="interrupted_after_partial_publish",
                     )
-                except Exception:
-                    pass
+                    post["status"] = "delete_scheduled"
+                    post["delete_at"] = delete_at
+                    self._arm_scheduled_post(post_id, post)
+                else:
+                    await self.registry.update_scheduled_post(post_id, status="failed", error="process_interrupted")
+                    try:
+                        await self.client.send_message(
+                            post.get("group_id"),
+                            "⚠️ اجرای قبلی هنگام ارسال قطع شد؛ ممکن است پست کامل یا ناقص رسیده باشد. برای جلوگیری از تکرار، خودکار دوباره فرستاده نشد.",
+                        )
+                    except Exception:
+                        pass
 
     async def close(self) -> None:
         for task in (*self.workers, *self.schedule_tasks.values(), *self.content_finalize_tasks.values()):
@@ -110,10 +129,15 @@ class FoxChanel:
 
         async def wait_and_enqueue() -> None:
             try:
-                delay = max(0.0, float(post.get("send_at", 0)) - time.time())
+                deleting = post.get("status") == "delete_scheduled"
+                target_time = post.get("delete_at", 0) if deleting else post.get("send_at", 0)
+                delay = max(0.0, float(target_time) - time.time())
                 if delay:
                     await asyncio.sleep(delay)
-                await self.publish_queue.put(post_id)
+                if deleting:
+                    await self.delete_queue.put(post_id)
+                else:
+                    await self.publish_queue.put(post_id)
             except asyncio.CancelledError:
                 raise
             finally:
@@ -174,11 +198,8 @@ class FoxChanel:
             elif stage == "time":
                 if normalized == "لغو":
                     parsed = ("post_cancel", "")
-                elif parse_delay_seconds(raw_text) is not None:
-                    parsed = ("post_time", raw_text)
                 else:
-                    post_pending["stage"] = "content"
-                    parsed = ("post_content", "")
+                    parsed = ("post_time", raw_text)
             elif stage == "confirm":
                 if normalized in {"تایید", "تأیید"}:
                     parsed = ("post_confirm", "")
@@ -501,16 +522,19 @@ class FoxChanel:
         if action == "help":
             await self._send_help(event)
             return
-        if action == "post_start":
+        if action in {"post_start", "post_temp_start"}:
             if flow:
-                await event.reply("یک فرایند پست باز دارید؛ آن را با «لغو» ببندید یا با «پایان محتوا» ادامه دهید.")
+                await event.reply("یک فرایند پست باز دارید؛ آن را با «لغو» ببندید یا ادامه دهید.")
                 return
             record = await self.registry.group(group_id)
             if not record.get("channel"):
                 await event.reply("ابتدا کانال این گروه را با «ثبت کانال [لینک]» یا ریپلای و «فعال سازی» ثبت کنید.")
                 return
-            self.post_flows[key] = {"stage": "content", "refs": [], "created": time.monotonic()}
-            text, entities = self._post_content_prompt()
+            mode = "temporary" if action == "post_temp_start" else "scheduled"
+            self.post_flows[key] = {
+                "stage": "content", "refs": [], "created": time.monotonic(), "mode": mode
+            }
+            text, entities = self._post_content_prompt(mode)
             await event.reply(text, formatting_entities=entities)
             return
         if action == "post_cancel":
@@ -555,8 +579,9 @@ class FoxChanel:
             if flow.get("stage") != "time":
                 return
             delay = parse_delay_seconds(value)
-            if delay is None:
-                await event.reply("زمان را به‌صورت «۱ ساعت»، «۲۰ دقیقه»، «۳۰ ثانیه»، «۱:۲۰» یا «الان» بفرستید.")
+            mode = flow.get("mode", "scheduled")
+            if delay is None or (mode == "temporary" and delay == 0):
+                await event.reply("مدت را با واحد بنویسید؛ مثل «۱ دقیقه»، «۵ دقیقه» یا «۱ ساعت». پست موقت باید بیشتر از صفر بماند.")
                 return
             record = await self.registry.group(group_id)
             link = record.get("channel")
@@ -576,12 +601,20 @@ class FoxChanel:
             flow["channel_link"] = link
             flow["stage"] = "confirm"
             timing = "همین حالا" if delay == 0 else f"{self._duration_label(delay)} دیگر"
-            preview_body = (
-                f"《 کانال «{title}» است.\n"
-                f"《 زمان ارسال: {timing}\n"
-                "برای نهایی کردن و زمان بندی بنویسید\n"
-                "«تایید»؛ برای لغو «لغو» را بفرستید."
-            )
+            if mode == "temporary":
+                preview_body = (
+                    f"《 کانال «{title}» است.\n"
+                    f"《 پس از ارسال، پست {self._duration_label(delay)} در کانال می‌ماند.\n"
+                    "برای نهایی کردن و انتشار بنویسید\n"
+                    "«تایید»؛ برای لغو «لغو» را بفرستید."
+                )
+            else:
+                preview_body = (
+                    f"《 کانال «{title}» است.\n"
+                    f"《 زمان ارسال: {timing}\n"
+                    "برای نهایی کردن و زمان بندی بنویسید\n"
+                    "«تایید»؛ برای لغو «لغو» را بفرستید."
+                )
             preview_text, preview_entities = self._quoted_template(
                 "پیش نمایش بالا برای 📋", preview_body
             )
@@ -602,14 +635,21 @@ class FoxChanel:
                 "sender_id": sender_id,
                 "channel_link": flow["channel_link"],
                 "refs": archived_refs,
-                "send_at": float(flow["send_at"]),
+                "send_at": time.time() if flow.get("mode") == "temporary" else float(flow["send_at"]),
                 "status": "scheduled",
+                "temporary": flow.get("mode") == "temporary",
+                "retention_seconds": int(flow["delay_seconds"]) if flow.get("mode") == "temporary" else None,
             }
             await self.registry.put_scheduled_post(post_id, post)
             self.post_flows.pop(key, None)
             self._arm_scheduled_post(post_id, post)
             warning = " بخشی از محتوا فقط از پیام اصلی خوانده می‌شود؛ آن پیام‌ها را حذف نکنید." if any(not ref.get("archived") for ref in archived_refs) else ""
-            if int(flow["delay_seconds"]) == 0:
+            if flow.get("mode") == "temporary":
+                await event.reply(
+                    f"✅ پست موقت تایید شد؛ انتشار در کانال شروع شد و پس از {self._duration_label(int(flow['delay_seconds']))} پاک می‌شود."
+                    + warning
+                )
+            elif int(flow["delay_seconds"]) == 0:
                 await event.reply("✅ پست تایید شد؛ انتشار در کانال شروع شد." + warning)
             else:
                 await event.reply(f"✅ پست تایید شد و برای {self._duration_label(int(flow['delay_seconds']))} دیگر زمان‌بندی شد." + warning)
@@ -638,13 +678,19 @@ class FoxChanel:
         ]
         return text, entities
 
-    def _post_content_prompt(self) -> tuple[str, list[Any]]:
+    def _post_content_prompt(self, mode: str = "scheduled") -> tuple[str, list[Any]]:
+        title = "پست موقت" if mode == "temporary" else "پست خودکار 🎯"
         return self._quoted_template(
-            "پست خودکار 🎯",
+            title,
             "لطفا متن ؛ فیلم ؛ گیف و .. رو همراه کپشن یا بدون کپشن ارسال کنید تا در کانال منتشر کنم",
         )
 
-    def _post_time_prompt(self) -> tuple[str, list[Any]]:
+    def _post_time_prompt(self, mode: str = "scheduled") -> tuple[str, list[Any]]:
+        if mode == "temporary":
+            return self._quoted_template(
+                "مدت ماندگاری پست در کانال",
+                "در چه زمانی پس از ارسال پاک شود؟\n۱ دقیقه\n۵ دقیقه\n۱ ساعت",
+            )
         return self._quoted_template(
             "در چه ساعت / دقیقه / ثانیه به کانال ارسال شود ؟ مثال دستوری",
             "۱ ساعت\n۱ دقیقه\n۳ ثانیه\n\nاگر میخواهید همین حالا ارسال شود بنویسید «الان»",
@@ -661,7 +707,7 @@ class FoxChanel:
                 flow = self.post_flows.get(key)
                 if flow and flow.get("stage") == "content" and flow.get("refs"):
                     flow["stage"] = "time"
-                    text, entities = self._post_time_prompt()
+                    text, entities = self._post_time_prompt(flow.get("mode", "scheduled"))
                     await self.client.send_message(group_id, text, formatting_entities=entities)
             except asyncio.CancelledError:
                 raise
@@ -680,7 +726,7 @@ class FoxChanel:
         if task:
             task.cancel()
         flow["stage"] = "time"
-        text, entities = self._post_time_prompt()
+        text, entities = self._post_time_prompt(flow.get("mode", "scheduled"))
         await event.reply(text, formatting_entities=entities)
 
     async def _send_help(self, event: Any) -> None:
@@ -730,8 +776,34 @@ class FoxChanel:
             messages.append(message)
         return messages
 
-    async def _copy_post_content(self, target: Any, refs: list[dict[str, Any]]) -> None:
+    @staticmethod
+    def _result_messages(result: Any) -> list[Any]:
+        if result is None:
+            return []
+        if isinstance(result, (list, tuple)):
+            return [message for message in result if message is not None]
+        return [result]
+
+    async def _copy_post_content(
+        self,
+        target: Any,
+        refs: list[dict[str, Any]],
+        on_sent: Any = None,
+    ) -> list[int]:
         messages = await self._load_post_messages(refs)
+        sent_ids: list[int] = []
+
+        async def record_result(result: Any) -> None:
+            outputs = self._result_messages(result)
+            ids = [int(message.id) for message in outputs if getattr(message, "id", None) is not None]
+            if len(ids) != len(outputs):
+                raise RuntimeError("channel send did not return every published message id")
+            if not ids:
+                raise RuntimeError("channel send returned no published message ids")
+            sent_ids.extend(ids)
+            if on_sent:
+                await on_sent(list(sent_ids))
+
         index = 0
         while index < len(messages):
             album_id = refs[index].get("album_id")
@@ -745,17 +817,20 @@ class FoxChanel:
                     end += 1
                 if end - index > 1:
                     batch = messages[index:end]
-                    await self.client.send_file(
+                    result = await self.client.send_file(
                         target,
                         [message.media for message in batch],
                         caption=[getattr(message, "message", "") or "" for message in batch],
                         formatting_entities=[getattr(message, "entities", None) or [] for message in batch],
                         parse_mode=None,
                     )
+                    await record_result(result)
                     index = end
                     continue
-            await self.client.send_message(target, messages[index])
+            result = await self.client.send_message(target, messages[index])
+            await record_result(result)
             index += 1
+        return sent_ids
 
     async def _delete_post_sources(self, refs: list[dict[str, Any]]) -> None:
         grouped: dict[str, list[int]] = {}
@@ -772,32 +847,122 @@ class FoxChanel:
         while True:
             post_id = await self.publish_queue.get()
             post = (await self.registry.scheduled_posts()).get(post_id)
+            sent_at: float | None = None
+            sent_ids: list[int] = []
             try:
                 if not post or post.get("status") != "scheduled":
                     continue
                 await self.registry.update_scheduled_post(post_id, status="sending")
                 entity = await self._resolve_channel(post["channel_link"])
-                await self._copy_post_content(entity, post["refs"])
+
+                async def remember_sent(message_ids: list[int]) -> None:
+                    nonlocal sent_at, sent_ids
+                    if sent_at is None:
+                        sent_at = time.time()
+                    sent_ids = list(message_ids)
+                    if post.get("temporary"):
+                        await self.registry.update_scheduled_post(
+                            post_id, published_message_ids=sent_ids, sent_at=sent_at
+                        )
+
+                await self._copy_post_content(entity, post["refs"], on_sent=remember_sent)
+                if post.get("temporary"):
+                    retention = max(1, int(post.get("retention_seconds") or 0))
+                    sent_at = time.time()
+                    delete_at = sent_at + retention
+                    await self.registry.update_scheduled_post(
+                        post_id,
+                        status="delete_scheduled",
+                        published_message_ids=sent_ids,
+                        sent_at=sent_at,
+                        delete_at=delete_at,
+                    )
+                    updated = (await self.registry.scheduled_posts()).get(post_id, {})
+                    self._arm_scheduled_post(post_id, updated)
+                    await self._delete_post_sources(post["refs"])
+                    try:
+                        await self.client.send_message(
+                            post["group_id"],
+                            f"✅ پست موقت در کانال منتشر شد و پس از {self._duration_label(retention)} پاک می‌شود.",
+                        )
+                    except Exception:
+                        pass
+                else:
+                    await self.registry.delete_scheduled_post(post_id)
+                    await self._delete_post_sources(post["refs"])
+                    try:
+                        await self.client.send_message(post["group_id"], "✅ پست خودکار در کانال ارسال شد.")
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if post:
+                    if post.get("temporary") and sent_ids:
+                        sent_at = sent_at or time.time()
+                        retention = max(1, int(post.get("retention_seconds") or 0))
+                        delete_at = max(time.time(), sent_at + retention)
+                        await self.registry.update_scheduled_post(
+                            post_id,
+                            status="delete_scheduled",
+                            published_message_ids=sent_ids,
+                            sent_at=sent_at,
+                            delete_at=delete_at,
+                            error="partial_publish",
+                        )
+                        updated = (await self.registry.scheduled_posts()).get(post_id, {})
+                        self._arm_scheduled_post(post_id, updated)
+                        message = "⚠️ انتشار پست موقت کامل نشد؛ پیام‌هایی که منتشر شدند برای پاک‌سازی زمان‌بندی شدند."
+                    else:
+                        await self.registry.update_scheduled_post(post_id, status="failed", error="publish_failed")
+                        message = "❌ ارسال پست کامل نشد. برای جلوگیری از ارسال تکراری، خودکار دوباره امتحان نمی‌شود."
+                    try:
+                        await self.client.send_message(post["group_id"], message)
+                    except Exception:
+                        pass
+            finally:
+                self.publish_queue.task_done()
+
+    async def _delete_worker(self) -> None:
+        while True:
+            post_id = await self.delete_queue.get()
+            post = (await self.registry.scheduled_posts()).get(post_id)
+            try:
+                if not post or post.get("status") not in {"delete_scheduled", "deleting"}:
+                    continue
+                message_ids = [int(value) for value in post.get("published_message_ids", [])]
+                if not message_ids:
+                    await self.registry.update_scheduled_post(
+                        post_id, status="failed", error="published_message_ids_missing"
+                    )
+                    continue
+                await self.registry.update_scheduled_post(post_id, status="deleting")
+                entity = await self._resolve_channel(post["channel_link"])
+                await self.client.delete_messages(entity, message_ids)
                 await self.registry.delete_scheduled_post(post_id)
-                await self._delete_post_sources(post["refs"])
                 try:
-                    await self.client.send_message(post["group_id"], "✅ پست خودکار در کانال ارسال شد.")
+                    await self.client.send_message(post["group_id"], "✅ پست موقت از کانال پاک شد.")
                 except Exception:
                     pass
             except asyncio.CancelledError:
                 raise
             except Exception:
                 if post:
-                    await self.registry.update_scheduled_post(post_id, status="failed", error="publish_failed")
+                    retry_at = time.time() + 60
+                    await self.registry.update_scheduled_post(
+                        post_id, status="delete_scheduled", delete_at=retry_at, error="delete_failed"
+                    )
+                    updated = (await self.registry.scheduled_posts()).get(post_id, {})
+                    self._arm_scheduled_post(post_id, updated)
                     try:
                         await self.client.send_message(
                             post["group_id"],
-                            "❌ ارسال پست خودکار کامل نشد. برای جلوگیری از ارسال تکراری، ارسال خودکار دوباره امتحان نمی‌شود.",
+                            "⚠️ حذف پست موقت از کانال با خطا مواجه شد؛ ربات یک دقیقهٔ دیگر دوباره تلاش می‌کند.",
                         )
                     except Exception:
                         pass
             finally:
-                self.publish_queue.task_done()
+                self.delete_queue.task_done()
 
     async def _send_message(self, event: Any, group_id: int, text: str) -> None:
         record = await self.registry.group(group_id)

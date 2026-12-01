@@ -43,6 +43,8 @@ def parse_command(text: str) -> tuple[str, str] | None:
         return "photo_cancel", ""
     if text == AUTO_POST:
         return "post_start", ""
+    if text == "پست موقت":
+        return "post_temp_start", ""
     if text == POST_FINISH:
         return "post_finish", ""
     if text in {POST_CONFIRM, "تأیید"}:
