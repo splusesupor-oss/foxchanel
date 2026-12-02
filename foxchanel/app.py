@@ -18,6 +18,7 @@ from .core import (
     message_link_from_text,
     parse_message_link,
     replace_formatted_fragment,
+    slice_formatted_entities,
     normalize_channel_link,
     normalize_command_text,
     parse_command,
@@ -302,7 +303,18 @@ class FoxChanel:
                 queue_name = kind
 
         queue = self.queues[queue_name]
-        queued_argument = (kind, argument) if queue_name in {"photo", "post", "edit"} else argument
+        if queue_name in {"photo", "post", "edit"}:
+            queued_argument = (kind, argument)
+        elif queue_name == "send":
+            body_start = len(raw_text) - len(argument)
+            entities = slice_formatted_entities(
+                raw_text,
+                self._message_entities(getattr(event, "message", None)),
+                body_start,
+            )
+            queued_argument = (argument, entities)
+        else:
+            queued_argument = argument
         try:
             queue.put_nowait((event, group_id, sender_id, queued_argument))
         except asyncio.QueueFull:
@@ -332,8 +344,9 @@ class FoxChanel:
                 elif kind == "edit":
                     action, value = argument
                     await self._handle_edit_action(event, group_id, sender_id, action, value)
-                else:
-                    await self._send_message(event, group_id, argument)
+                elif kind == "send":
+                    text, entities = argument
+                    await self._send_message(event, group_id, text, entities)
             except asyncio.CancelledError:
                 raise
             except UserFacingError as error:
@@ -762,7 +775,7 @@ class FoxChanel:
         except Exception:
             channel_owner, admins = "دریافت نشد (دسترسی کافی نیست)", []
         admin_lines = [f"{index}- {name}" for index, name in enumerate(admins, 1)] or ["ندارد"]
-        help_channel = os.getenv("FOXCHANEL_HELP_CHANNEL", "ثبت نشده").strip() or "ثبت نشده"
+        help_channel = os.getenv("FOXCHANEL_HELP_CHANNEL", "@plunai").strip() or "@plunai"
         lines = [
             "روباه در چنل فعال سازی شد",
             "مالک کانال",
@@ -1080,14 +1093,35 @@ class FoxChanel:
         lines = [
             "🛰برای گذاشتن پست خودکار در کانال بنویسید",
             "پست خودکار",
-            "📝برای ویرایش پیام در کانال بنویسید",
+            "🕯برای ارسال پست موقتی در کانال بنویسید",
+            "پست موقت",
+            "✂️ برای ویرایش یک پیام در کانال بنویسید",
             "ویرایش پیام",
+            "📮برای ارسال در لحظه یک پیام بنویسید؛ قالب‌های بولد و نقل‌قول هم حفظ می‌شوند",
+            "ارسال پیام [متن]",
+            "ارسال پیام سلام",
         ]
         text = "\n".join(lines)
         entities = self._template_entities(
             text,
-            {"پست خودکار", "ویرایش پیام"},
+            {"پست خودکار", "پست موقت", "ویرایش پیام"},
             set(lines),
+        )
+        from splusthon.tl.types import MessageEntityBlockquote
+
+        send_block_offset = self._utf16_length("\n".join(lines[:7]) + "\n")
+        send_block_text = "\n".join(lines[7:])
+        entities.append(
+            MessageEntityBlockquote(
+                offset=send_block_offset,
+                length=self._utf16_length(send_block_text),
+            )
+        )
+        entities.sort(
+            key=lambda entity: (
+                int(getattr(entity, "offset", 0) or 0),
+                0 if isinstance(entity, MessageEntityBlockquote) else 1,
+            )
         )
         await event.reply(text, formatting_entities=entities)
 
@@ -1309,14 +1343,18 @@ class FoxChanel:
             finally:
                 self.delete_queue.task_done()
 
-    async def _send_message(self, event: Any, group_id: int, text: str) -> None:
+    async def _send_message(
+        self, event: Any, group_id: int, text: str, entities: list[Any] | None = None
+    ) -> None:
         record = await self.registry.group(group_id)
         link = record.get("channel")
         if not link:
             await event.reply("ابتدا کانال همین گروه را با «ثبت کانال [لینک]» ثبت کنید.")
             return
         entity = await self._resolve_channel(link)
-        await self.client.send_message(entity, text)
+        await self.client.send_message(
+            entity, text, formatting_entities=list(entities or [])
+        )
         await event.reply("✅ پیام در کانال ارسال شد.")
 
 

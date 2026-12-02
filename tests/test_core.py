@@ -51,6 +51,7 @@ class FakeEvent:
 class FakeClient:
     def __init__(self):
         self.sent = []
+        self.sent_calls = []
         self.sent_files = []
         self.saved_messages = {}
         self.copied_messages = {}
@@ -96,6 +97,7 @@ class FakeClient:
             self.copied_messages[("me", self.copy_id)] = copied
             return copied
         self.sent.append((entity, text))
+        self.sent_calls.append((entity, text, kwargs))
         self.copy_id += 1
         return SimpleNamespace(id=self.copy_id)
 
@@ -122,6 +124,10 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_command("لغو تنظیم عکس"), ("photo_cancel", ""))
         self.assertEqual(parse_command("ثبت کانال @my_channel"), ("channel", "@my_channel"))
         self.assertEqual(parse_command("ارسال پیام سلام"), ("send", "سلام"))
+        self.assertEqual(
+            parse_command("ارسال پیام  سلام\nخط دوم"),
+            ("send", "سلام\nخط دوم"),
+        )
         self.assertIsNone(parse_command("ارسال پیام   "))
         self.assertIsNone(parse_command("سلام"))
 
@@ -250,7 +256,7 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                     setup_event.replies[0],
                     "روباه در چنل فعال سازی شد\nمالک کانال\n🧔: شناسایی نشد\n"
                     "ادمین های کانال\nندارد\nبرای دریافت دستورات بنویسید راهنما\n"
-                    "به درستی راهنما رو بخوانید\nکانال راهنما: ثبت نشده",
+                    "به درستی راهنما رو بخوانید\nکانال راهنما: @plunai",
                 )
                 self.assertEqual(len(setup_event.reply_entities[0]), 2)
                 self.assertNotIn("\n\n", setup_event.replies[0])
@@ -262,7 +268,51 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                     client.sent,
                     [(SimpleNamespace(title="کانال آزمایشی"), "سلام")],
                 )
+                self.assertEqual(client.sent_calls[-1][2]["formatting_entities"], [])
                 self.assertTrue(any("ارسال شد" in reply for reply in send_event.replies))
+            finally:
+                await app.close()
+
+    async def test_send_message_preserves_bold_and_blockquote_entities(self):
+        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@test_channel")
+                prefix = "ارسال پیام "
+                body = "😀 سلام\nخط دوم"
+                incoming_entities = [
+                    MessageEntityBlockquote(
+                        offset=utf16_length(prefix), length=utf16_length(body)
+                    ),
+                    MessageEntityBold(
+                        offset=utf16_length(prefix + "😀 "), length=utf16_length("سلام")
+                    ),
+                ]
+                message = SimpleNamespace(id=9, media=None, entities=incoming_entities)
+                event = FakeEvent(prefix + body, message=message)
+                await app.on_message(event)
+                await app.queues["send"].join()
+
+                _, sent_text, kwargs = client.sent_calls[-1]
+                self.assertEqual(sent_text, body)
+                self.assertEqual(
+                    [
+                        (type(entity).__name__, entity.offset, entity.length)
+                        for entity in kwargs["formatting_entities"]
+                    ],
+                    [
+                        ("MessageEntityBlockquote", 0, utf16_length(body)),
+                        (
+                            "MessageEntityBold",
+                            utf16_length("😀 "),
+                            utf16_length("سلام"),
+                        ),
+                    ],
+                )
             finally:
                 await app.close()
 
@@ -295,7 +345,7 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await app.close()
 
-    async def test_help_uses_bold_intro_and_bold_blockquote_command(self):
+    async def test_help_includes_formatted_channel_commands_and_one_send_quote(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = FoxChanel(FakeClient(), global_owner_id=37858988, state_path=Path(tmp) / "state.json")
             event = FakeEvent("راهنما")
@@ -306,18 +356,30 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 [
                     "🛰برای گذاشتن پست خودکار در کانال بنویسید",
                     "پست خودکار",
-                    "📝برای ویرایش پیام در کانال بنویسید",
+                    "🕯برای ارسال پست موقتی در کانال بنویسید",
+                    "پست موقت",
+                    "✂️ برای ویرایش یک پیام در کانال بنویسید",
                     "ویرایش پیام",
+                    "📮برای ارسال در لحظه یک پیام بنویسید؛ قالب‌های بولد و نقل‌قول هم حفظ می‌شوند",
+                    "ارسال پیام [متن]",
+                    "ارسال پیام سلام",
                 ],
             )
+            self.assertNotIn("\n\n", event.replies[0])
             entities = event.reply_entities[0]
-            self.assertEqual(len(entities), 6)
-            self.assertEqual(
-                [type(entity).__name__ for entity in entities],
-                [
-                    "MessageEntityBold", "MessageEntityBlockquote", "MessageEntityBold",
-                    "MessageEntityBold", "MessageEntityBlockquote", "MessageEntityBold",
-                ],
+            names = [type(entity).__name__ for entity in entities]
+            self.assertEqual(names.count("MessageEntityBold"), 9)
+            self.assertEqual(names.count("MessageEntityBlockquote"), 4)
+
+            send_quote_offset = utf16_length("\n".join(lines[:7]) + "\n")
+            send_quote_length = utf16_length("\n".join(lines[7:]))
+            self.assertTrue(
+                any(
+                    name == "MessageEntityBlockquote"
+                    and entity.offset == send_quote_offset
+                    and entity.length == send_quote_length
+                    for name, entity in zip(names, entities)
+                )
             )
 
     async def test_autopost_preview_confirm_and_immediate_publish(self):

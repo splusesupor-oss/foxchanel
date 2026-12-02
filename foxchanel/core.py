@@ -34,9 +34,28 @@ class UserFacingError(Exception):
     """A short, reviewed error string safe to show in the management group."""
 
 
+def _raw_send_body(text: str) -> str | None:
+    """Extract the exact text after the send command, without normalizing its body."""
+    raw_text = str(text or "")
+    tokenized = raw_text.replace("\u200c", " ")
+    tokens = list(re.finditer(r"\S+", tokenized))
+    if len(tokens) < 3:
+        return None
+    command = " ".join(normalize_command_text(token.group(0)) for token in tokens[:2])
+    if command != "ارسال پیام":
+        return None
+
+    body_start = tokens[1].end()
+    while body_start < len(raw_text) and (raw_text[body_start].isspace() or raw_text[body_start] == "\u200c"):
+        body_start += 1
+    body = raw_text[body_start:]
+    return body if body.strip() else None
+
+
 def parse_command(text: str) -> tuple[str, str] | None:
     """Return (kind, argument) for supported Persian group commands."""
-    text = normalize_command_text(text)
+    raw_text = str(text or "")
+    text = normalize_command_text(raw_text)
     if text == OWNER_COMMAND:
         return "owner", ""
     if text in {"فعال سازی", "فعال‌سازی"}:
@@ -67,8 +86,8 @@ def parse_command(text: str) -> tuple[str, str] | None:
         value = text[len(CHANNEL_PREFIX):].strip()
         return ("channel", value) if value else None
     if text.startswith(SEND_PREFIX):
-        value = text[len(SEND_PREFIX):]
-        return ("send", value) if value.strip() else None
+        value = _raw_send_body(raw_text)
+        return ("send", value) if value is not None else None
     return None
 
 
@@ -268,6 +287,20 @@ def _clip_entity_range(
     if clipped_end <= clipped_start:
         return None
     return _entity_slice(entity, clipped_start + shift, clipped_end + shift)
+
+
+def slice_formatted_entities(
+    text: str, entities: list[Any] | None, start_index: int
+) -> list[Any]:
+    """Clip entities to text[start_index:] and shift offsets to the slice origin."""
+    text = str(text or "")
+    start_index = max(0, min(len(text), int(start_index)))
+    start = utf16_length(text[:start_index])
+    end = utf16_length(text)
+    return [
+        clipped for entity in entities or []
+        if (clipped := _clip_entity_range(entity, start, end, -start)) is not None
+    ]
 
 
 def append_formatted_text(
