@@ -12,8 +12,12 @@ from typing import Any
 from .core import (
     Registry,
     UserFacingError,
+    append_formatted_text,
     channel_link_from_text,
     is_authorized,
+    message_link_from_text,
+    parse_message_link,
+    replace_formatted_fragment,
     normalize_channel_link,
     normalize_command_text,
     parse_command,
@@ -26,6 +30,7 @@ OWNER_CONFIG = ROOT / "config" / "owner.json"
 PHOTO_SESSION_TTL = 900
 PHOTO_COMMANDS = {"فعال سازی": "فعال سازی", "فعال‌سازی": "فعال سازی", "ثبت مالک": "ثبت مالک"}
 POST_FLOW_TTL = 3600
+EDIT_FLOW_TTL = 900
 
 
 def load_local_env() -> None:
@@ -67,12 +72,14 @@ class FoxChanel:
             "send": asyncio.Queue(maxsize=32),
             "photo": asyncio.Queue(maxsize=16),
             "post": asyncio.Queue(maxsize=32),
+            "edit": asyncio.Queue(maxsize=32),
         }
         self.publish_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.delete_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.channel_cache: dict[str, Any] = {}
         self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
         self.post_flows: dict[tuple[int, int], dict[str, Any]] = {}
+        self.edit_flows: dict[tuple[int, int], dict[str, Any]] = {}
         self.content_finalize_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.schedule_tasks: dict[str, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
@@ -178,6 +185,9 @@ class FoxChanel:
             elif parsed is None:
                 await event.reply("لطفاً عکس را ارسال کنید یا «لغو تنظیم عکس» بنویسید.")
                 return
+        if normalized == "ویرایش پیام" and photo_pending:
+            await event.reply("ابتدا مرحلهٔ تنظیم عکس را با «لغو تنظیم عکس» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
+            return
 
         post_pending = self.post_flows.get(session_key) if session_key else None
         if post_pending and time.monotonic() - post_pending.get("created", 0) > POST_FLOW_TTL:
@@ -186,6 +196,51 @@ class FoxChanel:
             if finalize_task:
                 finalize_task.cancel()
             post_pending = None
+
+        if normalized == "ویرایش پیام" and post_pending:
+            await event.reply("ابتدا فرایند پست باز را با «لغو» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
+            return
+
+        edit_pending = self.edit_flows.get(session_key) if session_key else None
+        if edit_pending and time.monotonic() - edit_pending.get("created", 0) > EDIT_FLOW_TTL:
+            self.edit_flows.pop(session_key, None)
+            edit_pending = None
+            if normalized != "ویرایش پیام":
+                await event.reply("⏱ زمان ویرایش تمام شد؛ برای شروع دوباره «ویرایش پیام» را بفرستید.")
+                return
+        if normalized == "ویرایش پیام":
+            parsed = ("edit_start", "")
+        elif edit_pending:
+            if normalized in {"لغو", "لغو ویرایش"}:
+                parsed = ("edit_cancel", "")
+            else:
+                stage = edit_pending.get("stage")
+                if stage == "link":
+                    parsed = ("edit_link", raw_text)
+                elif stage == "choice":
+                    if normalized in {"1", "۱", "١", "ویرایش متن", "1- ویرایش متن", "۱- ویرایش متن"}:
+                        parsed = ("edit_choose_text", "")
+                    elif normalized in {
+                        "2", "۲", "٢", "اضافه کردن متن", "افزودن متن",
+                        "2- اضافه کردن متن", "۲- اضافه کردن متن",
+                    }:
+                        parsed = ("edit_choose_append", "")
+                    else:
+                        parsed = ("edit_invalid_choice", "")
+                elif stage == "text":
+                    if normalized in {"ویرایش بخشی", "بخشی از متن"}:
+                        parsed = ("edit_partial_start", "")
+                    else:
+                        parsed = ("edit_replace_full", "")
+                elif stage == "partial_old":
+                    parsed = ("edit_partial_old", "")
+                elif stage == "partial_new":
+                    parsed = ("edit_partial_new", "")
+                elif stage == "append":
+                    parsed = ("edit_append", "")
+                else:
+                    parsed = ("edit_invalid_flow", "")
+
         if post_pending:
             stage = post_pending.get("stage")
             if stage == "content":
@@ -239,10 +294,15 @@ class FoxChanel:
                     return
             elif not is_authorized(self.global_owner_id, owners, sender_id):
                 return
-            queue_name = "post" if kind.startswith("post_") else kind
+            if kind.startswith("post_"):
+                queue_name = "post"
+            elif kind.startswith("edit_"):
+                queue_name = "edit"
+            else:
+                queue_name = kind
 
         queue = self.queues[queue_name]
-        queued_argument = (kind, argument) if queue_name in {"photo", "post"} else argument
+        queued_argument = (kind, argument) if queue_name in {"photo", "post", "edit"} else argument
         try:
             queue.put_nowait((event, group_id, sender_id, queued_argument))
         except asyncio.QueueFull:
@@ -269,6 +329,9 @@ class FoxChanel:
                 elif kind == "post":
                     action, value = argument
                     await self._handle_post_action(event, group_id, sender_id, action, value)
+                elif kind == "edit":
+                    action, value = argument
+                    await self._handle_edit_action(event, group_id, sender_id, action, value)
                 else:
                     await self._send_message(event, group_id, argument)
             except asyncio.CancelledError:
@@ -310,6 +373,290 @@ class FoxChanel:
                 entities.append(MessageEntityBlockquote(offset=offset, length=cls._utf16_length(line)))
             offset += cls._utf16_length(line) + 1
         return entities
+
+    @classmethod
+    def _template_entities(
+        cls, text: str, quoted_lines: set[str], bold_lines: set[str]
+    ) -> list[Any]:
+        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
+
+        entities = []
+        offset = 0
+        for line in text.split("\n"):
+            length = cls._utf16_length(line)
+            if line in quoted_lines and line:
+                entities.append(MessageEntityBlockquote(offset=offset, length=length))
+            if line in bold_lines and line:
+                entities.append(MessageEntityBold(offset=offset, length=length))
+            offset += length + 1
+        return entities
+
+    async def _reply_edit_header(self, event: Any, header: str, body: str) -> None:
+        text = f"{header}\n{body}"
+        entities = self._template_entities(text, {header}, {header})
+        await event.reply(text, formatting_entities=entities)
+
+    async def _reply_edit_link_prompt(self, event: Any) -> None:
+        await self._reply_edit_header(
+            event,
+            "ویرایشگر متن",
+            "لطفاً لینک پیامی که میخواهید ویرایش بشه رو ارسال کنید داخل کانال روی پیام کلیک کن و لینک پیام رو انتخاب و اینجا ارسال کنید",
+        )
+
+    async def _reply_edit_choice_prompt(self, event: Any) -> None:
+        question = "میخواهید خود متن قسمتی ویرایش یا حذف بشه یا متن جدید به متن فعلی اضافه بشه؟"
+        option_edit = "1- ویرایش متن"
+        option_append = "2- اضافه کردن متن"
+        text = "\n".join((question, "", option_edit, option_append))
+        entities = self._template_entities(
+            text,
+            {option_edit, option_append},
+            {question, option_edit, option_append},
+        )
+        await event.reply(text, formatting_entities=entities)
+
+    @staticmethod
+    def _raw_message_text(message: Any, fallback: str = "") -> str:
+        if message is None:
+            return str(fallback or "")
+        value = getattr(message, "raw_text", None)
+        if value is None:
+            value = getattr(message, "message", None)
+        if value is None:
+            value = fallback
+        return str(value or "")
+
+    @staticmethod
+    def _message_entities(message: Any) -> list[Any]:
+        return list(getattr(message, "entities", None) or []) if message is not None else []
+
+    @staticmethod
+    def _message_file(message: Any) -> Any | None:
+        if message is None:
+            return None
+        media = getattr(message, "media", None)
+        if media is None or type(media).__name__ in {"MessageMediaEmpty", "MessageMediaWebPage"}:
+            return None
+        media_name = type(media).__name__
+        if media_name in {"MessageMediaPhoto", "MessageMediaDocument"}:
+            return media
+        if getattr(message, "photo", None) is not None or getattr(message, "document", None) is not None:
+            return media
+        return None
+
+    @classmethod
+    def _has_unsupported_edit_media(cls, message: Any) -> bool:
+        media = getattr(message, "media", None) if message is not None else None
+        return bool(
+            media is not None
+            and type(media).__name__ not in {"MessageMediaEmpty", "MessageMediaWebPage"}
+            and cls._message_file(message) is None
+        )
+
+    @classmethod
+    def _message_link_from_event(cls, event: Any) -> tuple[str, int]:
+        message = getattr(event, "message", None)
+        text = cls._raw_message_text(message, getattr(event, "raw_text", ""))
+        try:
+            return message_link_from_text(text)
+        except UserFacingError:
+            for entity in cls._message_entities(message):
+                url = getattr(entity, "url", None)
+                if url:
+                    try:
+                        return parse_message_link(url)
+                    except ValueError:
+                        continue
+            raise
+
+    async def _resolve_message_channel(self, channel_ref: str) -> Any:
+        if channel_ref.startswith(("http://", "https://")):
+            return await self._resolve_channel(channel_ref)
+        if channel_ref.lstrip("-").isdigit():
+            raw_id = int(channel_ref)
+            candidates = [raw_id]
+            if raw_id > 0:
+                # SPlusthon marks channel peers as -(10^12 + channel_id).
+                candidates = [-(1_000_000_000_000 + raw_id), raw_id]
+            for channel_id in candidates:
+                try:
+                    return await self.client.get_entity(channel_id)
+                except Exception:
+                    continue
+            raise UserFacingError(
+                "کانالِ لینک پیام پیدا نشد؛ حساب سشن‌دار باید عضو کانال باشد یا لینک عمومی بفرستید."
+            ) from None
+        try:
+            return await self._resolve_channel("@" + channel_ref.lstrip("@"))
+        except Exception:
+            raise UserFacingError("کانالِ لینک پیام پیدا نشد یا حساب به آن دسترسی ندارد.") from None
+
+    async def _handle_edit_action(
+        self, event: Any, group_id: int, sender_id: int, action: str, value: str
+    ) -> None:
+        key = (group_id, sender_id)
+        flow = self.edit_flows.get(key)
+
+        if action == "edit_start":
+            self.edit_flows[key] = {"stage": "link", "created": time.monotonic()}
+            await self._reply_edit_link_prompt(event)
+            return
+        if action == "edit_cancel":
+            self.edit_flows.pop(key, None)
+            await event.reply("✅ فرایند ویرایش پیام لغو شد.")
+            return
+        if flow is None:
+            await event.reply("فرایند ویرایش فعال نیست؛ برای شروع «ویرایش پیام» را بفرستید.")
+            return
+
+        if action == "edit_link":
+            channel_ref, message_id = self._message_link_from_event(event)
+            try:
+                entity = await self._resolve_message_channel(channel_ref)
+                target = await self.client.get_messages(entity, ids=message_id)
+                if isinstance(target, (list, tuple)):
+                    target = target[0] if target else None
+            except UserFacingError:
+                raise
+            except Exception:
+                raise UserFacingError(
+                    "پیام از روی لینک پیدا نشد؛ مطمئن شوید لینک مستقیم همان پیام است و حساب به کانال دسترسی دارد."
+                ) from None
+            if target is None:
+                raise UserFacingError("پیامِ لینک‌شده پیدا نشد یا حساب به آن دسترسی ندارد.")
+            flow.update({
+                "stage": "choice",
+                "entity": entity,
+                "message_id": int(message_id),
+                "original_text": self._raw_message_text(target),
+                "original_entities": self._message_entities(target),
+                "target_has_media": self._message_file(target) is not None,
+            })
+            await self._reply_edit_choice_prompt(event)
+            return
+
+        if action == "edit_invalid_choice":
+            await event.reply("لطفاً فقط گزینهٔ ۱ یا ۲ را بفرستید.")
+            await self._reply_edit_choice_prompt(event)
+            return
+
+        if action == "edit_choose_text":
+            flow["stage"] = "text"
+            await self._reply_edit_header(
+                event,
+                "ویرایش متن",
+                "متن جدید را بفرستید تا متن کامل جایگزین شود. برای ویرایش بخشی، «ویرایش بخشی» را بفرستید.",
+            )
+            return
+
+        if action == "edit_choose_append":
+            flow["stage"] = "append"
+            await self._reply_edit_header(
+                event,
+                "اضافه کردن متن",
+                "متن یا عکس، ویدئو، موسیقی یا فایل را بفرستید؛ متن جدید با یک خط خالی زیر متن فعلی قرار میگیرد.",
+            )
+            return
+
+        if action == "edit_partial_start":
+            flow["stage"] = "partial_old"
+            await self._reply_edit_header(
+                event,
+                "ویرایش بخشی",
+                "عبارت فعلی را دقیقاً و به‌تنهایی بفرستید.",
+            )
+            return
+
+        if action == "edit_partial_old":
+            message = getattr(event, "message", None)
+            old_fragment = self._raw_message_text(message, getattr(event, "raw_text", ""))
+            if (
+                not old_fragment
+                or self._message_file(message) is not None
+                or self._has_unsupported_edit_media(message)
+            ):
+                raise UserFacingError("برای پیدا کردن بخش قبلی، فقط همان عبارت متنی را بفرستید.")
+            try:
+                replace_formatted_fragment(
+                    flow.get("original_text", ""), flow.get("original_entities", []),
+                    old_fragment, "", [],
+                )
+            except ValueError as error:
+                raise UserFacingError(str(error)) from None
+            flow["old_fragment"] = old_fragment
+            flow["stage"] = "partial_new"
+            await self._reply_edit_header(
+                event,
+                "متن جایگزین",
+                "متن یا فایلِ همراهِ کپشن را بفرستید؛ برای حذف این قسمت، «حذف» را بفرستید.",
+            )
+            return
+
+        if action not in {"edit_replace_full", "edit_partial_new", "edit_append"}:
+            await event.reply("مرحلهٔ ویرایش شناخته نشد؛ «لغو» بفرستید و دوباره شروع کنید.")
+            return
+
+        message = getattr(event, "message", None)
+        new_text = self._raw_message_text(message, getattr(event, "raw_text", ""))
+        new_entities = self._message_entities(message)
+        new_media = self._message_file(message)
+        if self._has_unsupported_edit_media(message):
+            raise UserFacingError("این نوع رسانه قابل پیوست به پیام نیست؛ عکس، ویدئو، موسیقی یا فایل بفرستید.")
+        if action == "edit_partial_new" and normalize_command_text(new_text) == "حذف" and new_media is None:
+            new_text, new_entities = "", []
+        if not new_text and new_media is None:
+            raise UserFacingError("متن یا فایلِ پشتیبانی‌شده‌ای دریافت نشد؛ متن، عکس، ویدئو، موسیقی یا فایل بفرستید.")
+
+        try:
+            if action == "edit_replace_full":
+                result_text, result_entities = new_text, new_entities
+                success = "✅ متن پیام ویرایش شد."
+            elif action == "edit_append":
+                result_text, result_entities = append_formatted_text(
+                    flow.get("original_text", ""), flow.get("original_entities", []),
+                    new_text, new_entities,
+                )
+                success = "✅ متن و پیوست به همان پیام اضافه شد."
+            else:
+                result_text, result_entities = replace_formatted_fragment(
+                    flow.get("original_text", ""), flow.get("original_entities", []),
+                    flow.get("old_fragment", ""), new_text, new_entities,
+                )
+                success = "✅ بخش انتخاب‌شده از متن ویرایش شد."
+        except ValueError as error:
+            raise UserFacingError(str(error)) from None
+
+        if not result_text and new_media is None and not flow.get("target_has_media"):
+            try:
+                await self.client.delete_messages(flow["entity"], [flow["message_id"]])
+            except Exception as error:
+                raise UserFacingError(
+                    f"متن خالی قابل ذخیره نیست و حذف پیام هم انجام نشد ({type(error).__name__})."
+                ) from None
+            self.edit_flows.pop(key, None)
+            await event.reply("✅ متن پیام کاملاً حذف شد.")
+            return
+
+        try:
+            await self.client.edit_message(
+                flow["entity"],
+                int(flow["message_id"]),
+                result_text,
+                formatting_entities=result_entities,
+                **({"file": new_media} if new_media is not None else {}),
+            )
+        except Exception as error:
+            name = type(error).__name__
+            if any(token in name.lower() for token in ("authorrequired", "chatadminrequired", "messageidinvalid")):
+                raise UserFacingError(
+                    "سروش اجازهٔ ویرایش این پیام را نداد؛ حساب سشن‌دار باید نویسنده یا دارای دسترسی ویرایش کانال باشد."
+                ) from None
+            raise UserFacingError(f"ویرایش پیام انجام نشد ({name})؛ لینک و دسترسی کانال را بررسی کنید.") from None
+
+        self.edit_flows.pop(key, None)
+        if new_media is not None:
+            success += " رسانهٔ ارسالی به همان پیام پیوست شد."
+        await event.reply(success)
 
     async def _group_title(self, event: Any) -> str:
         try:
@@ -730,20 +1077,18 @@ class FoxChanel:
         await event.reply(text, formatting_entities=entities)
 
     async def _send_help(self, event: Any) -> None:
-        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
-
         lines = [
             "🛰برای گذاشتن پست خودکار در کانال بنویسید",
             "پست خودکار",
+            "📝برای ویرایش پیام در کانال بنویسید",
+            "ویرایش پیام",
         ]
         text = "\n".join(lines)
-        bold_header = MessageEntityBold(offset=0, length=self._utf16_length(lines[0]))
-        command_offset = self._utf16_length(lines[0]) + 1
-        entities = [
-            bold_header,
-            MessageEntityBlockquote(offset=command_offset, length=self._utf16_length(lines[1])),
-            MessageEntityBold(offset=command_offset, length=self._utf16_length(lines[1])),
-        ]
+        entities = self._template_entities(
+            text,
+            {"پست خودکار", "ویرایش پیام"},
+            set(lines),
+        )
         await event.reply(text, formatting_entities=entities)
 
     async def _archive_post_refs(self, refs: list[dict[str, Any]]) -> list[dict[str, Any]]:

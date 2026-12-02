@@ -7,11 +7,16 @@ from types import SimpleNamespace
 from foxchanel.app import FoxChanel
 from foxchanel.core import (
     Registry,
+    append_formatted_text,
     channel_link_from_text,
     is_authorized,
+    message_link_from_text,
     normalize_channel_link,
     parse_command,
     parse_delay_seconds,
+    parse_message_link,
+    replace_formatted_fragment,
+    utf16_length,
 )
 
 
@@ -51,6 +56,7 @@ class FakeClient:
         self.copied_messages = {}
         self.copy_id = 800
         self.deleted = []
+        self.edits = []
 
     async def get_entity(self, target):
         return SimpleNamespace(title=target)
@@ -93,6 +99,10 @@ class FakeClient:
         self.copy_id += 1
         return SimpleNamespace(id=self.copy_id)
 
+    async def edit_message(self, entity, message_id, text, **kwargs):
+        self.edits.append((entity, message_id, text, kwargs))
+        return SimpleNamespace(id=message_id, raw_text=text, message=text)
+
     async def delete_messages(self, entity, ids):
         self.deleted.append((entity, list(ids)))
         for message_id in ids:
@@ -105,6 +115,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_command("ثبت مالک"), ("owner", ""))
         self.assertEqual(parse_command("فعال سازی"), ("activate", ""))
         self.assertEqual(parse_command("پست موقت"), ("post_temp_start", ""))
+        self.assertEqual(parse_command("ویرایش پیام"), ("edit_start", ""))
         self.assertEqual(parse_command("فعال‌سازی"), ("activate", ""))
         self.assertEqual(parse_command("تنظیم عکس فعال سازی"), ("photo_setup", "فعال سازی"))
         self.assertEqual(parse_command("لغو عکس ثبت مالک"), ("photo_reset", "ثبت مالک"))
@@ -131,6 +142,61 @@ class CoreTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             normalize_channel_link("https://t.me/test_channel")
+
+    def test_message_link_parser_accepts_soroush_message_url_shapes(self):
+        self.assertEqual(parse_message_link("https://splus.ir/test_channel/123"), ("test_channel", 123))
+        self.assertEqual(parse_message_link("https://splus.ir/c/12345/678"), ("12345", 678))
+        self.assertEqual(
+            parse_message_link("https://splus.ir/test_channel?message_id=99"),
+            ("test_channel", 99),
+        )
+        self.assertEqual(
+            parse_message_link("https://splus.ir/joingroup/AbC_12/77"),
+            ("https://splus.ir/joingroup/AbC_12", 77),
+        )
+        self.assertEqual(
+            message_link_from_text("پیام: https://splus.ir/test_channel/123."),
+            ("test_channel", 123),
+        )
+        with self.assertRaises(ValueError):
+            parse_message_link("https://t.me/test_channel/123")
+        with self.assertRaises(ValueError):
+            parse_message_link("https://splus.ir/test_channel")
+
+    def test_formatted_append_and_partial_replacement_use_utf16_offsets(self):
+        from splusthon.tl.types import MessageEntityBold, MessageEntityItalic
+
+        original = "😀 old tail"
+        original_entities = [MessageEntityItalic(offset=3, length=3)]
+        added_entities = [MessageEntityBold(offset=0, length=3)]
+        appended, entities = append_formatted_text(
+            original, original_entities, "new", added_entities
+        )
+        self.assertEqual(appended, "😀 old tail\n\nnew")
+        self.assertEqual([(e.offset, e.length) for e in entities], [(3, 3), (13, 3)])
+        normalized, normalized_entities = append_formatted_text(
+            "old\n", [MessageEntityItalic(offset=0, length=4)],
+            "\nnew", [MessageEntityBold(offset=1, length=3)],
+        )
+        self.assertEqual(normalized, "old\n\nnew")
+        self.assertEqual([(e.offset, e.length) for e in normalized_entities], [(0, 3), (5, 3)])
+
+        replaced, entities = replace_formatted_fragment(
+            original,
+            [MessageEntityBold(offset=0, length=utf16_length("😀 old")),
+             MessageEntityItalic(offset=utf16_length("😀 old "), length=utf16_length("tail"))],
+            "old",
+            "new",
+            added_entities,
+        )
+        self.assertEqual(replaced, "😀 new tail")
+        self.assertEqual(
+            [(type(e).__name__, e.offset, e.length) for e in entities],
+            [("MessageEntityBold", 0, 3), ("MessageEntityItalic", 7, 4),
+             ("MessageEntityBold", 3, 3)],
+        )
+        with self.assertRaises(ValueError):
+            replace_formatted_fragment("echo echo", [], "echo", "x", [])
 
     def test_owner_authorization_uses_numeric_ids(self):
         self.assertTrue(is_authorized(1, [2], 2))
@@ -237,13 +303,22 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             lines = event.replies[0].splitlines()
             self.assertEqual(
                 lines,
-                ["🛰برای گذاشتن پست خودکار در کانال بنویسید", "پست خودکار"],
+                [
+                    "🛰برای گذاشتن پست خودکار در کانال بنویسید",
+                    "پست خودکار",
+                    "📝برای ویرایش پیام در کانال بنویسید",
+                    "ویرایش پیام",
+                ],
             )
             entities = event.reply_entities[0]
-            self.assertEqual(len(entities), 3)
-            self.assertEqual(type(entities[0]).__name__, "MessageEntityBold")
-            self.assertEqual(type(entities[1]).__name__, "MessageEntityBlockquote")
-            self.assertEqual(type(entities[2]).__name__, "MessageEntityBold")
+            self.assertEqual(len(entities), 6)
+            self.assertEqual(
+                [type(entity).__name__ for entity in entities],
+                [
+                    "MessageEntityBold", "MessageEntityBlockquote", "MessageEntityBold",
+                    "MessageEntityBold", "MessageEntityBlockquote", "MessageEntityBold",
+                ],
+            )
 
     async def test_autopost_preview_confirm_and_immediate_publish(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,6 +482,160 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                 persisted = await app.registry.scheduled_posts()
                 self.assertEqual(len(persisted), 1)
                 self.assertEqual(next(iter(persisted.values()))["status"], "delete_scheduled")
+            finally:
+                await app.close()
+
+    async def test_edit_workflow_matches_screenshot_and_replaces_full_text_with_entities(self):
+        from splusthon.tl.types import MessageEntityBlockquote, MessageEntityBold
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("sample_channel")
+            target = SimpleNamespace(
+                id=42, raw_text="متن قدیمی", message="متن قدیمی", media=None,
+                photo=None, document=None, entities=[],
+            )
+            client.saved_messages[(str(target_entity), 42)] = target
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["edit"].join()
+
+                start = FakeEvent("ویرایش پیام")
+                await send(start)
+                self.assertEqual(
+                    start.replies[0],
+                    "ویرایشگر متن\n"
+                    "لطفاً لینک پیامی که میخواهید ویرایش بشه رو ارسال کنید داخل کانال روی پیام کلیک کن و لینک پیام رو انتخاب و اینجا ارسال کنید",
+                )
+                self.assertTrue(any(isinstance(e, MessageEntityBlockquote) for e in start.reply_entities[0]))
+                self.assertTrue(any(isinstance(e, MessageEntityBold) for e in start.reply_entities[0]))
+
+                link = FakeEvent("https://splus.ir/sample_channel/42")
+                await send(link)
+                self.assertEqual(
+                    link.replies[0],
+                    "میخواهید خود متن قسمتی ویرایش یا حذف بشه یا متن جدید به متن فعلی اضافه بشه؟\n\n"
+                    "1- ویرایش متن\n2- اضافه کردن متن",
+                )
+                quote_entities = [
+                    e for e in link.reply_entities[0] if isinstance(e, MessageEntityBlockquote)
+                ]
+                self.assertEqual(len(quote_entities), 2)
+                self.assertNotIn("1- ویرایش متن\n\n2- اضافه کردن متن", link.replies[0])
+
+                choose = FakeEvent("۱")
+                await send(choose)
+                self.assertIn("متن کامل جایگزین شود", choose.replies[0])
+
+                replacement_text = "متن تازه"
+                replacement_entity = MessageEntityBold(offset=0, length=utf16_length(replacement_text))
+                replacement_message = SimpleNamespace(
+                    id=99, raw_text=replacement_text, message=replacement_text, media=None,
+                    photo=None, document=None, entities=[replacement_entity],
+                )
+                replacement = FakeEvent(replacement_text, message=replacement_message)
+                await send(replacement)
+
+                self.assertEqual(len(client.edits), 1)
+                _, message_id, text, kwargs = client.edits[0]
+                self.assertEqual(message_id, 42)
+                self.assertEqual(text, replacement_text)
+                self.assertEqual(kwargs["formatting_entities"], [replacement_entity])
+                self.assertNotIn("file", kwargs)
+                self.assertFalse(app.edit_flows)
+            finally:
+                await app.close()
+
+    async def test_partial_edit_preserves_utf16_formatting_outside_replaced_range(self):
+        from splusthon.tl.types import MessageEntityBold, MessageEntityItalic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("partial_channel")
+            original_text = "😀 old tail"
+            original_entities = [
+                MessageEntityBold(offset=0, length=utf16_length("😀 old")),
+                MessageEntityItalic(offset=utf16_length("😀 old "), length=utf16_length("tail")),
+            ]
+            target = SimpleNamespace(
+                id=43, raw_text=original_text, message=original_text, media=None,
+                photo=None, document=None, entities=original_entities,
+            )
+            client.saved_messages[(str(target_entity), 43)] = target
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["edit"].join()
+
+                await send(FakeEvent("ویرایش پیام"))
+                await send(FakeEvent("https://splus.ir/partial_channel/43"))
+                await send(FakeEvent("1"))
+                await send(FakeEvent("ویرایش بخشی"))
+                await send(FakeEvent("old"))
+                replacement_text = "new"
+                replacement_entity = MessageEntityBold(offset=0, length=3)
+                replacement_message = SimpleNamespace(
+                    id=100, raw_text=replacement_text, message=replacement_text, media=None,
+                    photo=None, document=None, entities=[replacement_entity],
+                )
+                await send(FakeEvent(replacement_text, message=replacement_message))
+
+                _, message_id, text, kwargs = client.edits[0]
+                self.assertEqual(message_id, 43)
+                self.assertEqual(text, "😀 new tail")
+                self.assertEqual(
+                    [(type(e).__name__, e.offset, e.length) for e in kwargs["formatting_entities"]],
+                    [("MessageEntityBold", 0, 3), ("MessageEntityItalic", 7, 4),
+                     ("MessageEntityBold", 3, 3)],
+                )
+            finally:
+                await app.close()
+
+    async def test_append_text_and_document_to_same_post_with_blank_line_and_entities(self):
+        from splusthon.tl.types import MessageEntityBold, MessageEntityItalic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("append_channel")
+            original_text = "old"
+            original_entity = MessageEntityItalic(offset=0, length=3)
+            target = SimpleNamespace(
+                id=44, raw_text=original_text, message=original_text, media=None,
+                photo=None, document=None, entities=[original_entity],
+            )
+            client.saved_messages[(str(target_entity), 44)] = target
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["edit"].join()
+
+                await send(FakeEvent("ویرایش پیام"))
+                await send(FakeEvent("https://splus.ir/append_channel/44"))
+                await send(FakeEvent("2"))
+                media = type("MessageMediaDocument", (), {})()
+                caption = "new"
+                caption_entity = MessageEntityBold(offset=0, length=3)
+                media_message = SimpleNamespace(
+                    id=101, raw_text=caption, message=caption, media=media,
+                    photo=None, document=None, entities=[caption_entity],
+                )
+                await send(FakeEvent(caption, message=media_message))
+
+                _, message_id, text, kwargs = client.edits[0]
+                self.assertEqual(message_id, 44)
+                self.assertEqual(text, "old\n\nnew")
+                self.assertIs(kwargs["file"], media)
+                self.assertEqual(
+                    [(type(e).__name__, e.offset, e.length) for e in kwargs["formatting_entities"]],
+                    [("MessageEntityItalic", 0, 3), ("MessageEntityBold", 5, 3)],
+                )
             finally:
                 await app.close()
 
