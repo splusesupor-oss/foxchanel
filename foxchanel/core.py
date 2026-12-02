@@ -20,6 +20,7 @@ PHOTO_RESET_PREFIX = "لغو عکس "
 PHOTO_CANCEL = "لغو تنظیم عکس"
 AUTO_POST = "پست خودکار"
 EDIT_MESSAGE = "ویرایش پیام"
+DELETE_MESSAGE = "پاک پیام"
 POST_FINISH = "پایان محتوا"
 POST_CONFIRM = "تایید"
 POST_CANCEL = "لغو"
@@ -66,6 +67,8 @@ def parse_command(text: str) -> tuple[str, str] | None:
         return "post_start", ""
     if text == EDIT_MESSAGE:
         return "edit_start", ""
+    if text == DELETE_MESSAGE:
+        return "delete_start", ""
     if text == "پست موقت":
         return "post_temp_start", ""
     if text == POST_FINISH:

@@ -55,12 +55,25 @@ class FakeClient:
         self.sent_files = []
         self.saved_messages = {}
         self.copied_messages = {}
+        self.peer_ids = {}
         self.copy_id = 800
         self.deleted = []
         self.edits = []
 
     async def get_entity(self, target):
         return SimpleNamespace(title=target)
+
+    async def get_peer_id(self, peer, add_mark=True):
+        if isinstance(peer, int):
+            return peer
+        if hasattr(peer, "channel_id"):
+            marked = -(1_000_000_000_000 + int(peer.channel_id))
+            return marked if add_mark else int(peer.channel_id)
+        title = str(getattr(peer, "title", peer)).lstrip("@")
+        if title not in self.peer_ids:
+            self.peer_ids[title] = -(1_000_000_000_000 + len(self.peer_ids) + 1)
+        marked = self.peer_ids[title]
+        return marked if add_mark else -marked - 1_000_000_000_000
 
     async def get_input_entity(self, entity):
         return entity
@@ -71,7 +84,12 @@ class FakeClient:
         return SimpleNamespace(chat=SimpleNamespace(title="کانال آزمایشی"))
 
     async def get_messages(self, entity, ids):
-        return self.saved_messages.get((str(entity), ids)) or self.copied_messages.get((str(entity), ids))
+        def lookup(message_id):
+            return self.saved_messages.get((str(entity), message_id)) or self.copied_messages.get((str(entity), message_id))
+
+        if isinstance(ids, (list, tuple)):
+            return [message for message_id in ids if (message := lookup(message_id)) is not None]
+        return lookup(ids)
 
     async def send_file(self, entity, media, **kwargs):
         self.sent_files.append((entity, media, kwargs))
@@ -118,6 +136,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_command("فعال سازی"), ("activate", ""))
         self.assertEqual(parse_command("پست موقت"), ("post_temp_start", ""))
         self.assertEqual(parse_command("ویرایش پیام"), ("edit_start", ""))
+        self.assertEqual(parse_command("پاک پیام"), ("delete_start", ""))
         self.assertEqual(parse_command("فعال‌سازی"), ("activate", ""))
         self.assertEqual(parse_command("تنظیم عکس فعال سازی"), ("photo_setup", "فعال سازی"))
         self.assertEqual(parse_command("لغو عکس ثبت مالک"), ("photo_reset", "ثبت مالک"))
@@ -316,6 +335,154 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await app.close()
 
+    async def test_delete_one_message_by_link_uses_only_registered_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("delete_channel")
+            client.saved_messages[(str(target_entity), 601)] = SimpleNamespace(id=601)
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@delete_channel")
+
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["delete"].join()
+
+                start = FakeEvent("پاک پیام")
+                await send(start)
+                self.assertEqual(
+                    start.replies[0],
+                    "پاک پیام های کانال\nمیخواهید یک پیام رو پاک کنید یا دست جمعی چند پیام رو؟\n"
+                    "1- یک پیام\n2- دست جمعی",
+                )
+                self.assertEqual(
+                    [type(entity).__name__ for entity in start.reply_entities[0]],
+                    ["MessageEntityBlockquote", "MessageEntityBold", "MessageEntityBold"],
+                )
+
+                choose = FakeEvent("1")
+                await send(choose)
+                self.assertIn("لینک همان پیامی که میخواهید پاک بشه", choose.replies[0])
+
+                link = FakeEvent("https://splus.ir/delete_channel/601")
+                await send(link)
+                self.assertEqual(client.deleted[-1], (target_entity, [601]))
+                self.assertEqual(link.replies[-1], "✅ پیام از کانال پاک شد.")
+                self.assertFalse(app.delete_flows)
+            finally:
+                await app.close()
+
+    async def test_bulk_delete_collects_multiple_links_then_deletes_exact_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("batch_channel")
+            for message_id in (702, 703, 704):
+                client.saved_messages[(str(target_entity), message_id)] = SimpleNamespace(id=message_id)
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@batch_channel")
+
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["delete"].join()
+
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("۲"))
+                links = FakeEvent(
+                    "https://splus.ir/batch_channel/702,https://splus.ir/batch_channel/703"
+                )
+                await send(links)
+                self.assertFalse(client.deleted)
+                self.assertEqual(app.delete_flows[(-10001, 37858988)]["message_ids"], [702, 703])
+
+                forwarded_message = SimpleNamespace(
+                    id=55,
+                    raw_text="پیام فورواردشده",
+                    media=None,
+                    entities=[],
+                    fwd_from=SimpleNamespace(
+                        from_id=SimpleNamespace(title="batch_channel"),
+                        channel_post=704,
+                        saved_from_peer=None,
+                        saved_from_msg_id=None,
+                    ),
+                )
+                await send(FakeEvent("پیام فورواردشده", message=forwarded_message))
+                self.assertEqual(app.delete_flows[(-10001, 37858988)]["message_ids"], [702, 703, 704])
+
+                finish = FakeEvent("حذف")
+                await send(finish)
+                self.assertEqual(client.deleted[-1], (target_entity, [702, 703, 704]))
+                self.assertEqual(finish.replies[-1], "✅ 3 پیام از کانال پاک شد.")
+                self.assertFalse(app.delete_flows)
+
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("2"))
+                await send(FakeEvent("https://splus.ir/batch_channel/705"))
+                missing_finish = FakeEvent("حذف")
+                await send(missing_finish)
+                self.assertEqual(len(client.deleted), 1)
+                self.assertIn("هیچ‌کدام پاک نشدند", missing_finish.replies[-1])
+                self.assertIn((-10001, 37858988), app.delete_flows)
+            finally:
+                await app.close()
+
+    async def test_delete_forwarded_channel_message_and_reject_other_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("forward_channel")
+            client.saved_messages[(str(target_entity), 804)] = SimpleNamespace(id=804)
+            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@forward_channel")
+
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["delete"].join()
+
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("1"))
+                forwarded_message = SimpleNamespace(
+                    id=44,
+                    raw_text="متن پست",
+                    media=None,
+                    entities=[],
+                    fwd_from=SimpleNamespace(
+                        from_id=SimpleNamespace(title="forward_channel"),
+                        channel_post=804,
+                        saved_from_peer=None,
+                        saved_from_msg_id=None,
+                    ),
+                )
+                forwarded = FakeEvent("متن پست", message=forwarded_message)
+                await send(forwarded)
+                self.assertEqual(client.deleted[-1], (target_entity, [804]))
+
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("1"))
+                wrong_forward = SimpleNamespace(
+                    id=45,
+                    raw_text="پست دیگر",
+                    media=None,
+                    entities=[],
+                    fwd_from=SimpleNamespace(
+                        from_id=SimpleNamespace(title="unregistered_channel"),
+                        channel_post=805,
+                        saved_from_peer=None,
+                        saved_from_msg_id=None,
+                    ),
+                )
+                rejected = FakeEvent("پست دیگر", message=wrong_forward)
+                await send(rejected)
+                self.assertEqual(len(client.deleted), 1)
+                self.assertIn("متعلق به کانال ثبت‌شده", rejected.replies[-1])
+                self.assertIn((-10001, 37858988), app.delete_flows)
+            finally:
+                await app.close()
+
     async def test_global_owner_can_configure_and_use_activation_photo(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
@@ -363,16 +530,18 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                     "📮برای ارسال در لحظه یک پیام بنویسید؛ قالب‌های بولد و نقل‌قول هم حفظ می‌شوند",
                     "ارسال پیام [متن]",
                     "ارسال پیام سلام",
+                    "🧹برای پاک کردن یک یا چند پیام در کانال بنویسید",
+                    "پاک پیام",
                 ],
             )
             self.assertNotIn("\n\n", event.replies[0])
             entities = event.reply_entities[0]
             names = [type(entity).__name__ for entity in entities]
-            self.assertEqual(names.count("MessageEntityBold"), 9)
-            self.assertEqual(names.count("MessageEntityBlockquote"), 4)
+            self.assertEqual(names.count("MessageEntityBold"), 11)
+            self.assertEqual(names.count("MessageEntityBlockquote"), 5)
 
             send_quote_offset = utf16_length("\n".join(lines[:7]) + "\n")
-            send_quote_length = utf16_length("\n".join(lines[7:]))
+            send_quote_length = utf16_length("\n".join(lines[7:9]))
             self.assertTrue(
                 any(
                     name == "MessageEntityBlockquote"

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -32,6 +33,8 @@ PHOTO_SESSION_TTL = 900
 PHOTO_COMMANDS = {"فعال سازی": "فعال سازی", "فعال‌سازی": "فعال سازی", "ثبت مالک": "ثبت مالک"}
 POST_FLOW_TTL = 3600
 EDIT_FLOW_TTL = 900
+DELETE_FLOW_TTL = 900
+MAX_BULK_DELETE_TARGETS = 100
 
 
 def load_local_env() -> None:
@@ -74,6 +77,7 @@ class FoxChanel:
             "photo": asyncio.Queue(maxsize=16),
             "post": asyncio.Queue(maxsize=32),
             "edit": asyncio.Queue(maxsize=32),
+            "delete": asyncio.Queue(maxsize=32),
         }
         self.publish_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.delete_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
@@ -81,6 +85,7 @@ class FoxChanel:
         self.photo_sessions: dict[tuple[int, int], tuple[str, float]] = {}
         self.post_flows: dict[tuple[int, int], dict[str, Any]] = {}
         self.edit_flows: dict[tuple[int, int], dict[str, Any]] = {}
+        self.delete_flows: dict[tuple[int, int], dict[str, Any]] = {}
         self.content_finalize_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.schedule_tasks: dict[str, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
@@ -189,6 +194,9 @@ class FoxChanel:
         if normalized == "ویرایش پیام" and photo_pending:
             await event.reply("ابتدا مرحلهٔ تنظیم عکس را با «لغو تنظیم عکس» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
             return
+        if normalized == "پاک پیام" and photo_pending:
+            await event.reply("ابتدا مرحلهٔ تنظیم عکس را با «لغو تنظیم عکس» ببندید؛ سپس «پاک پیام» را بفرستید.")
+            return
 
         post_pending = self.post_flows.get(session_key) if session_key else None
         if post_pending and time.monotonic() - post_pending.get("created", 0) > POST_FLOW_TTL:
@@ -201,6 +209,9 @@ class FoxChanel:
         if normalized == "ویرایش پیام" and post_pending:
             await event.reply("ابتدا فرایند پست باز را با «لغو» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
             return
+        if normalized == "پاک پیام" and post_pending:
+            await event.reply("ابتدا فرایند پست باز را با «لغو» ببندید؛ سپس «پاک پیام» را بفرستید.")
+            return
 
         edit_pending = self.edit_flows.get(session_key) if session_key else None
         if edit_pending and time.monotonic() - edit_pending.get("created", 0) > EDIT_FLOW_TTL:
@@ -209,6 +220,24 @@ class FoxChanel:
             if normalized != "ویرایش پیام":
                 await event.reply("⏱ زمان ویرایش تمام شد؛ برای شروع دوباره «ویرایش پیام» را بفرستید.")
                 return
+        if normalized == "پاک پیام" and edit_pending:
+            await event.reply("ابتدا فرایند ویرایش را با «لغو» ببندید؛ سپس «پاک پیام» را بفرستید.")
+            return
+
+        delete_pending = self.delete_flows.get(session_key) if session_key else None
+        if delete_pending and time.monotonic() - delete_pending.get("created", 0) > DELETE_FLOW_TTL:
+            self.delete_flows.pop(session_key, None)
+            delete_pending = None
+            if normalized != "پاک پیام":
+                await event.reply("⏱ زمان پاک پیام تمام شد؛ برای شروع دوباره «پاک پیام» را بفرستید.")
+                return
+        if normalized == "ویرایش پیام" and delete_pending:
+            await event.reply("ابتدا فرایند پاک پیام را با «لغو» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
+            return
+        if normalized == "پاک پیام" and delete_pending:
+            await event.reply("فرایند پاک پیام باز است؛ برای لغو آن «لغو» بفرستید یا گزینهٔ فعلی را ادامه دهید.")
+            return
+
         if normalized == "ویرایش پیام":
             parsed = ("edit_start", "")
         elif edit_pending:
@@ -265,6 +294,38 @@ class FoxChanel:
                     await event.reply("برای نهایی‌کردن بنویسید «تایید» یا برای لغو «لغو».")
                     return
 
+        if delete_pending:
+            if normalized in {"لغو", "لغو پاک پیام"} and not self._message_has_forward_header(
+                getattr(event, "message", None)
+            ):
+                parsed = ("delete_cancel", "")
+            elif normalized == "پاک پیام":
+                await event.reply("فرایند پاک پیام باز است؛ برای لغو آن «لغو» بفرستید.")
+                return
+            else:
+                stage = delete_pending.get("stage")
+                forwarded = self._message_has_forward_header(getattr(event, "message", None))
+                if stage == "choice":
+                    if normalized in {"1", "۱", "١", "یک پیام", "1- یک پیام", "۱- یک پیام"}:
+                        parsed = ("delete_choose_single", "")
+                    elif normalized in {
+                        "2", "۲", "٢", "دست جمعی", "دسته جمعی", "2- دست جمعی", "۲- دست جمعی",
+                    }:
+                        parsed = ("delete_choose_bulk", "")
+                    else:
+                        parsed = ("delete_invalid_choice", "")
+                elif stage == "single":
+                    parsed = ("delete_single_input", "")
+                elif stage == "bulk":
+                    if normalized in {"حذف", "پایان", "انجام"} and not forwarded:
+                        parsed = ("delete_bulk_finish", "")
+                    else:
+                        parsed = ("delete_bulk_input", "")
+                else:
+                    parsed = ("delete_invalid_flow", "")
+        elif normalized == "پاک پیام":
+            parsed = ("delete_start", "")
+
         if not parsed:
             return
         kind, argument = parsed
@@ -299,11 +360,13 @@ class FoxChanel:
                 queue_name = "post"
             elif kind.startswith("edit_"):
                 queue_name = "edit"
+            elif kind.startswith("delete_"):
+                queue_name = "delete"
             else:
                 queue_name = kind
 
         queue = self.queues[queue_name]
-        if queue_name in {"photo", "post", "edit"}:
+        if queue_name in {"photo", "post", "edit", "delete"}:
             queued_argument = (kind, argument)
         elif queue_name == "send":
             body_start = len(raw_text) - len(argument)
@@ -344,6 +407,9 @@ class FoxChanel:
                 elif kind == "edit":
                     action, value = argument
                     await self._handle_edit_action(event, group_id, sender_id, action, value)
+                elif kind == "delete":
+                    action, value = argument
+                    await self._handle_delete_action(event, group_id, sender_id, action, value)
                 elif kind == "send":
                     text, entities = argument
                     await self._send_message(event, group_id, text, entities)
@@ -481,6 +547,215 @@ class FoxChanel:
                     except ValueError:
                         continue
             raise
+
+    @staticmethod
+    def _forward_header(message: Any) -> Any | None:
+        if message is None:
+            return None
+        header = getattr(message, "fwd_from", None)
+        if header is None:
+            header = getattr(message, "forward", None)
+        return getattr(header, "original_fwd", header) if header is not None else None
+
+    @classmethod
+    def _message_has_forward_header(cls, message: Any) -> bool:
+        return cls._forward_header(message) is not None
+
+    @classmethod
+    def _forwarded_message_target(cls, message: Any) -> tuple[Any, int] | None:
+        header = cls._forward_header(message)
+        if header is None:
+            return None
+        saved_peer = getattr(header, "saved_from_peer", None)
+        saved_id = getattr(header, "saved_from_msg_id", None)
+        if saved_peer is not None and saved_id is not None:
+            try:
+                return saved_peer, int(saved_id)
+            except (TypeError, ValueError):
+                return None
+        source_peer = getattr(header, "from_id", None)
+        channel_post = getattr(header, "channel_post", None)
+        if source_peer is not None and channel_post is not None:
+            try:
+                return source_peer, int(channel_post)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    async def _peer_marked_id(self, peer: Any) -> int:
+        getter = getattr(self.client, "get_peer_id", None)
+        if getter is not None:
+            try:
+                value = getter(peer)
+                if hasattr(value, "__await__"):
+                    value = await value
+                return int(value)
+            except Exception:
+                pass
+        try:
+            from splusthon import utils
+            return int(utils.get_peer_id(peer))
+        except Exception:
+            pass
+        peer_type = type(peer).__name__.lower()
+        if hasattr(peer, "channel_id"):
+            return -(1_000_000_000_000 + int(peer.channel_id))
+        if hasattr(peer, "chat_id"):
+            return -int(peer.chat_id)
+        if hasattr(peer, "user_id"):
+            return int(peer.user_id)
+        if "channel" in peer_type and hasattr(peer, "id"):
+            return -(1_000_000_000_000 + int(peer.id))
+        raise UserFacingError("شناسهٔ کانال قابل تشخیص نیست؛ لینک مستقیم پیام را بفرستید.")
+
+    async def _registered_channel_entity(self, group_id: int) -> Any:
+        record = await self.registry.group(group_id)
+        link = record.get("channel")
+        if not link:
+            raise UserFacingError("ابتدا کانال این گروه را با «ثبت کانال [لینک]» ثبت کنید.")
+        try:
+            return await self._resolve_channel(link)
+        except UserFacingError:
+            raise
+        except Exception as error:
+            raise UserFacingError(
+                f"کانال ثبت‌شده در دسترس نیست ({type(error).__name__})."
+            ) from None
+
+    @classmethod
+    def _message_link_candidates(cls, event: Any) -> list[tuple[str, int]]:
+        message = getattr(event, "message", None)
+        text = cls._raw_message_text(message, getattr(event, "raw_text", ""))
+        candidates = re.findall(
+            r"https?://(?:(?!https?://)[^\s<>])+", text, flags=re.IGNORECASE
+        )
+        candidates.extend(
+            str(url) for entity in cls._message_entities(message)
+            if (url := getattr(entity, "url", None))
+        )
+        links: list[tuple[str, int]] = []
+        for candidate in candidates:
+            try:
+                parsed = parse_message_link(candidate)
+            except ValueError:
+                continue
+            if parsed not in links:
+                links.append(parsed)
+        return links
+
+    async def _delete_targets_from_event(self, event: Any, group_id: int) -> list[int]:
+        registered = await self._registered_channel_entity(group_id)
+        registered_peer_id = await self._peer_marked_id(registered)
+        message = getattr(event, "message", None)
+        if self._message_has_forward_header(message):
+            forwarded = self._forwarded_message_target(message)
+            if forwarded is None:
+                raise UserFacingError(
+                    "مبدأ این فوروارد مشخص نیست؛ لینک مستقیم پیام کانال را بفرستید."
+                )
+            source_peer, message_id = forwarded
+            try:
+                source_peer_id = await self._peer_marked_id(source_peer)
+            except Exception:
+                raise UserFacingError(
+                    "مبدأ فوروارد قابل شناسایی نیست؛ لینک مستقیم پیام کانال را بفرستید."
+                ) from None
+            if source_peer_id != registered_peer_id:
+                raise UserFacingError("این پیام فورواردشده متعلق به کانال ثبت‌شدهٔ این گروه نیست.")
+            if message_id <= 0:
+                raise UserFacingError("شناسهٔ پیام اصلی در فوروارد معتبر نیست.")
+            return [message_id]
+
+        links = self._message_link_candidates(event)
+        if not links:
+            raise UserFacingError(
+                "لینک مستقیم پیام سروش‌پلاس یا خود پیام فورواردشدهٔ کانال را بفرستید."
+            )
+        message_ids: list[int] = []
+        for channel_ref, message_id in links:
+            try:
+                linked_entity = await self._resolve_message_channel(channel_ref)
+                linked_peer_id = await self._peer_marked_id(linked_entity)
+            except UserFacingError:
+                raise
+            except Exception:
+                raise UserFacingError(
+                    "کانالِ لینک پیام پیدا نشد یا حساب به آن دسترسی ندارد."
+                ) from None
+            if linked_peer_id != registered_peer_id:
+                raise UserFacingError("همهٔ لینک‌ها باید مربوط به کانال ثبت‌شدهٔ همین گروه باشند.")
+            message_ids.append(int(message_id))
+        return list(dict.fromkeys(message_ids))
+
+    async def _delete_channel_messages(
+        self, event: Any, group_id: int, message_ids: list[int]
+    ) -> None:
+        message_ids = list(dict.fromkeys(int(message_id) for message_id in message_ids))
+        if not message_ids:
+            raise UserFacingError("هیچ پیامی برای پاک‌کردن انتخاب نشده است.")
+        entity = await self._registered_channel_entity(group_id)
+        request_ids: Any = message_ids[0] if len(message_ids) == 1 else message_ids
+        try:
+            fetched = await self.client.get_messages(entity, ids=request_ids)
+        except Exception as error:
+            raise UserFacingError(
+                f"دسترسی به پیام‌های کانال ممکن نشد ({type(error).__name__})؛ هیچ پیامی پاک نشد."
+            ) from None
+        messages = list(fetched) if isinstance(fetched, (list, tuple)) else [fetched]
+        found_ids = {
+            int(message.id)
+            for message in messages
+            if message is not None
+            and type(message).__name__ != "MessageEmpty"
+            and getattr(message, "id", None) is not None
+        }
+        missing = [message_id for message_id in message_ids if message_id not in found_ids]
+        if missing:
+            raise UserFacingError(
+                f"{len(missing)} پیام پیدا نشد یا در دسترس نیست؛ برای جلوگیری از حذف اشتباه هیچ‌کدام پاک نشدند."
+            )
+        try:
+            await self.client.delete_messages(entity, message_ids)
+        except Exception as error:
+            name = type(error).__name__
+            if any(word in name.lower() for word in ("adminrequired", "rightforbidden", "authorrequired")):
+                raise UserFacingError(
+                    "سروش اجازهٔ حذف نداد؛ حساب سشن‌دار باید دسترسی حذف پیام در کانال داشته باشد."
+                ) from None
+            raise UserFacingError(
+                f"حذف پیام‌ها انجام نشد ({name})؛ دسترسی حذف در کانال را بررسی کنید."
+            ) from None
+        count = len(message_ids)
+        await event.reply("✅ پیام از کانال پاک شد." if count == 1 else f"✅ {count} پیام از کانال پاک شد.")
+
+    async def _reply_delete_choice_prompt(self, event: Any) -> None:
+        header = "پاک پیام های کانال"
+        question = "میخواهید یک پیام رو پاک کنید یا دست جمعی چند پیام رو؟"
+        single = "1- یک پیام"
+        bulk = "2- دست جمعی"
+        lines = [header, question, single, bulk]
+        text = "\n".join(lines)
+        entities = self._template_entities(
+            text,
+            {header},
+            {header, question},
+        )
+        await event.reply(text, formatting_entities=entities)
+
+    async def _reply_delete_single_prompt(self, event: Any) -> None:
+        await self._reply_edit_header(
+            event,
+            "پاک یک پیام",
+            "لینک همان پیامی که میخواهید پاک بشه ارسال کنید یا پیام رو فوروارد کنید.",
+        )
+
+    async def _reply_delete_bulk_prompt(self, event: Any) -> None:
+        await self._reply_edit_header(
+            event,
+            "پاک دست جمعی",
+            "لینک پیام‌هایی که میخواهید پاک کنید را بفرستید یا خود پیام‌ها را یکی‌یکی فوروارد کنید. "
+            "بعد از ارسال همه، «حذف» را بفرستید (حداکثر ۱۰۰ پیام)؛ برای لغو «لغو» را بفرستید.",
+        )
 
     async def _resolve_message_channel(self, channel_ref: str) -> Any:
         if channel_ref.startswith(("http://", "https://")):
@@ -670,6 +945,79 @@ class FoxChanel:
         if new_media is not None:
             success += " رسانهٔ ارسالی به همان پیام پیوست شد."
         await event.reply(success)
+
+    async def _handle_delete_action(
+        self, event: Any, group_id: int, sender_id: int, action: str, value: str
+    ) -> None:
+        key = (group_id, sender_id)
+        flow = self.delete_flows.get(key)
+
+        if action == "delete_start":
+            record = await self.registry.group(group_id)
+            if not record.get("channel"):
+                await event.reply("ابتدا کانال این گروه را با «ثبت کانال [لینک]» ثبت کنید.")
+                return
+            self.delete_flows[key] = {"stage": "choice", "created": time.monotonic()}
+            await self._reply_delete_choice_prompt(event)
+            return
+        if action == "delete_cancel":
+            self.delete_flows.pop(key, None)
+            await event.reply("✅ فرایند پاک پیام لغو شد؛ هیچ پیامی پاک نشد.")
+            return
+        if flow is None:
+            await event.reply("فرایند پاک پیام فعال نیست؛ برای شروع «پاک پیام» را بفرستید.")
+            return
+
+        if action == "delete_invalid_choice":
+            await event.reply("لطفاً فقط گزینهٔ ۱ یا ۲ را بفرستید.")
+            await self._reply_delete_choice_prompt(event)
+            return
+        if action == "delete_choose_single":
+            flow.update({"stage": "single", "created": time.monotonic()})
+            await self._reply_delete_single_prompt(event)
+            return
+        if action == "delete_choose_bulk":
+            flow.update({"stage": "bulk", "message_ids": [], "created": time.monotonic()})
+            await self._reply_delete_bulk_prompt(event)
+            return
+
+        if action == "delete_single_input":
+            message_ids = await self._delete_targets_from_event(event, group_id)
+            if len(message_ids) != 1:
+                raise UserFacingError(
+                    "برای پاک یک پیام، فقط یک لینک یا یک پیام فورواردشده بفرستید."
+                )
+            await self._delete_channel_messages(event, group_id, message_ids)
+            self.delete_flows.pop(key, None)
+            return
+
+        if action == "delete_bulk_input":
+            incoming_ids = await self._delete_targets_from_event(event, group_id)
+            existing_ids = list(flow.get("message_ids", []))
+            combined_ids = list(dict.fromkeys([*existing_ids, *incoming_ids]))
+            if len(combined_ids) > MAX_BULK_DELETE_TARGETS:
+                raise UserFacingError(
+                    f"حداکثر {MAX_BULK_DELETE_TARGETS} پیام را در هر نوبت می‌توانید انتخاب کنید."
+                )
+            flow["message_ids"] = combined_ids
+            flow["created"] = time.monotonic()
+            added_count = len(combined_ids) - len(existing_ids)
+            await event.reply(
+                f"✅ {added_count} پیام جدید ثبت شد؛ مجموعاً {len(combined_ids)} پیام آماده است. "
+                "برای افزودن پیام‌های دیگر، لینک یا فوروارد بفرستید؛ برای اجرای حذف «حذف» و برای لغو «لغو» را بفرستید."
+            )
+            return
+
+        if action == "delete_bulk_finish":
+            message_ids = list(flow.get("message_ids", []))
+            if not message_ids:
+                await event.reply("هنوز پیامی انتخاب نشده؛ لینک یا فوروارد بفرستید یا «لغو» کنید.")
+                return
+            await self._delete_channel_messages(event, group_id, message_ids)
+            self.delete_flows.pop(key, None)
+            return
+
+        await event.reply("مرحلهٔ پاک پیام شناخته نشد؛ «لغو» بفرستید و دوباره شروع کنید.")
 
     async def _group_title(self, event: Any) -> str:
         try:
@@ -1100,17 +1448,19 @@ class FoxChanel:
             "📮برای ارسال در لحظه یک پیام بنویسید؛ قالب‌های بولد و نقل‌قول هم حفظ می‌شوند",
             "ارسال پیام [متن]",
             "ارسال پیام سلام",
+            "🧹برای پاک کردن یک یا چند پیام در کانال بنویسید",
+            "پاک پیام",
         ]
         text = "\n".join(lines)
         entities = self._template_entities(
             text,
-            {"پست خودکار", "پست موقت", "ویرایش پیام"},
+            {"پست خودکار", "پست موقت", "ویرایش پیام", "پاک پیام"},
             set(lines),
         )
         from splusthon.tl.types import MessageEntityBlockquote
 
         send_block_offset = self._utf16_length("\n".join(lines[:7]) + "\n")
-        send_block_text = "\n".join(lines[7:])
+        send_block_text = "\n".join(lines[7:9])
         entities.append(
             MessageEntityBlockquote(
                 offset=send_block_offset,
