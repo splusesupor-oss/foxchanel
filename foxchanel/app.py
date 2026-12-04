@@ -34,6 +34,7 @@ PHOTO_COMMANDS = {"فعال سازی": "فعال سازی", "فعال‌سازی
 POST_FLOW_TTL = 3600
 EDIT_FLOW_TTL = 900
 DELETE_FLOW_TTL = 900
+BULK_DELETE_IDLE_SECONDS = 1.2
 MAX_BULK_DELETE_TARGETS = 100
 
 
@@ -66,9 +67,16 @@ def invite_hash(link: str) -> tuple[str, str]:
 class FoxChanel:
     """Bounded, independent command queues plus a separate timed publisher."""
 
-    def __init__(self, client: Any, global_owner_id: int, state_path: Path = STATE_PATH):
+    def __init__(
+        self,
+        client: Any,
+        global_owner_id: int,
+        state_path: Path = STATE_PATH,
+        bulk_delete_idle_seconds: float = BULK_DELETE_IDLE_SECONDS,
+    ):
         self.client = client
         self.global_owner_id = global_owner_id
+        self.bulk_delete_idle_seconds = max(0.01, float(bulk_delete_idle_seconds))
         self.registry = Registry(state_path)
         self.queues: dict[str, asyncio.Queue] = {
             "owner": asyncio.Queue(maxsize=32),
@@ -77,7 +85,7 @@ class FoxChanel:
             "photo": asyncio.Queue(maxsize=16),
             "post": asyncio.Queue(maxsize=32),
             "edit": asyncio.Queue(maxsize=32),
-            "delete": asyncio.Queue(maxsize=32),
+            "delete": asyncio.Queue(maxsize=256),
         }
         self.publish_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.delete_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
@@ -87,6 +95,7 @@ class FoxChanel:
         self.edit_flows: dict[tuple[int, int], dict[str, Any]] = {}
         self.delete_flows: dict[tuple[int, int], dict[str, Any]] = {}
         self.content_finalize_tasks: dict[tuple[int, int], asyncio.Task] = {}
+        self.delete_finalize_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.schedule_tasks: dict[str, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
 
@@ -127,14 +136,20 @@ class FoxChanel:
                         pass
 
     async def close(self) -> None:
-        for task in (*self.workers, *self.schedule_tasks.values(), *self.content_finalize_tasks.values()):
+        all_tasks = [
+            *self.workers,
+            *self.schedule_tasks.values(),
+            *self.content_finalize_tasks.values(),
+            *self.delete_finalize_tasks.values(),
+        ]
+        for task in all_tasks:
             task.cancel()
-        tasks = [*self.workers, *self.schedule_tasks.values(), *self.content_finalize_tasks.values()]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
         self.workers.clear()
         self.schedule_tasks.clear()
         self.content_finalize_tasks.clear()
+        self.delete_finalize_tasks.clear()
 
     def _arm_scheduled_post(self, post_id: str, post: dict[str, Any]) -> None:
         if post_id in self.schedule_tasks:
@@ -224,21 +239,31 @@ class FoxChanel:
             await event.reply("ابتدا فرایند ویرایش را با «لغو» ببندید؛ سپس «پاک پیام» را بفرستید.")
             return
 
+        forwarded_message = self._message_has_forward_header(getattr(event, "message", None))
         delete_pending = self.delete_flows.get(session_key) if session_key else None
         if delete_pending and time.monotonic() - delete_pending.get("created", 0) > DELETE_FLOW_TTL:
-            self.delete_flows.pop(session_key, None)
+            self._clear_delete_flow(session_key)
             delete_pending = None
-            if normalized != "پاک پیام":
+            if normalized != "پاک پیام" and (parsed is None or forwarded_message):
                 await event.reply("⏱ زمان پاک پیام تمام شد؛ برای شروع دوباره «پاک پیام» را بفرستید.")
                 return
-        if normalized == "ویرایش پیام" and delete_pending:
-            await event.reply("ابتدا فرایند پاک پیام را با «لغو» ببندید؛ سپس «ویرایش پیام» را بفرستید.")
+        if (
+            delete_pending
+            and not forwarded_message
+            and not delete_pending.get("message_ids")
+            and parsed is not None
+            and parsed[0] not in {"post_cancel", "post_confirm", "post_finish"}
+        ):
+            self._clear_delete_flow(session_key)
+            delete_pending = None
+        if normalized == "ویرایش پیام" and delete_pending and not forwarded_message:
+            await event.reply("در حال حذف پیام‌های انتخابی هستید؛ چند لحظه صبر کنید.")
             return
-        if normalized == "پاک پیام" and delete_pending:
-            await event.reply("فرایند پاک پیام باز است؛ برای لغو آن «لغو» بفرستید یا گزینهٔ فعلی را ادامه دهید.")
+        if normalized == "پاک پیام" and delete_pending and not forwarded_message:
+            await event.reply("در حال حذف پیام‌های انتخابی هستید؛ چند لحظه صبر کنید.")
             return
 
-        if normalized == "ویرایش پیام":
+        if normalized == "ویرایش پیام" and not (delete_pending and forwarded_message):
             parsed = ("edit_start", "")
         elif edit_pending:
             if normalized in {"لغو", "لغو ویرایش"}:
@@ -295,35 +320,39 @@ class FoxChanel:
                     return
 
         if delete_pending:
-            if normalized in {"لغو", "لغو پاک پیام"} and not self._message_has_forward_header(
-                getattr(event, "message", None)
-            ):
-                parsed = ("delete_cancel", "")
-            elif normalized == "پاک پیام":
-                await event.reply("فرایند پاک پیام باز است؛ برای لغو آن «لغو» بفرستید.")
-                return
+            flow_id = str(delete_pending.get("flow_id") or "")
+            if normalized in {"لغو", "لغو پاک پیام"} and not forwarded_message:
+                parsed = ("delete_cancel", flow_id)
             else:
                 stage = delete_pending.get("stage")
-                forwarded = self._message_has_forward_header(getattr(event, "message", None))
                 if stage == "choice":
-                    if normalized in {"1", "۱", "١", "یک پیام", "1- یک پیام", "۱- یک پیام"}:
-                        parsed = ("delete_choose_single", "")
-                    elif normalized in {
-                        "2", "۲", "٢", "دست جمعی", "دسته جمعی", "2- دست جمعی", "۲- دست جمعی",
-                    }:
-                        parsed = ("delete_choose_bulk", "")
+                    if (
+                        normalized in {"1", "۱", "١", "یک پیام", "1- یک پیام", "۱- یک پیام"}
+                        and not forwarded_message
+                    ):
+                        parsed = ("delete_choose_single", flow_id)
+                    elif (
+                        normalized
+                        in {"2", "۲", "٢", "دست جمعی", "دسته جمعی", "2- دست جمعی", "۲- دست جمعی"}
+                        and not forwarded_message
+                    ):
+                        parsed = ("delete_choose_bulk", flow_id)
                     else:
-                        parsed = ("delete_invalid_choice", "")
+                        parsed = ("delete_invalid_choice", flow_id)
                 elif stage == "single":
-                    parsed = ("delete_single_input", "")
+                    parsed = ("delete_single_input", flow_id)
                 elif stage == "bulk":
-                    if normalized in {"حذف", "پایان", "انجام"} and not forwarded:
-                        parsed = ("delete_bulk_finish", "")
+                    if (
+                        normalized in {"حذف", "پایان", "انجام"}
+                        and not forwarded_message
+                        and delete_pending.get("message_ids")
+                    ):
+                        parsed = ("delete_bulk_finish", flow_id)
                     else:
-                        parsed = ("delete_bulk_input", "")
+                        parsed = ("delete_bulk_input", flow_id)
                 else:
-                    parsed = ("delete_invalid_flow", "")
-        elif normalized == "پاک پیام":
+                    parsed = ("delete_invalid_flow", flow_id)
+        elif normalized == "پاک پیام" and not forwarded_message:
             parsed = ("delete_start", "")
 
         if not parsed:
@@ -753,8 +782,54 @@ class FoxChanel:
         await self._reply_edit_header(
             event,
             "پاک دست جمعی",
-            "لینک پیام‌هایی که میخواهید پاک کنید را بفرستید یا خود پیام‌ها را یکی‌یکی فوروارد کنید. "
-            "بعد از ارسال همه، «حذف» را بفرستید (حداکثر ۱۰۰ پیام)؛ برای لغو «لغو» را بفرستید.",
+            "لینک پیام‌هایی که میخواهید پاک بشن ارسال کنید یا پیام‌ها رو دست جمعی فوروارد کنید.",
+        )
+
+    def _clear_delete_flow(self, key: tuple[int, int] | None) -> dict[str, Any] | None:
+        if key is None:
+            return None
+        task = self.delete_finalize_tasks.pop(key, None)
+        if task and task is not asyncio.current_task():
+            task.cancel()
+        return self.delete_flows.pop(key, None)
+
+    def _arm_bulk_delete_finalize(
+        self,
+        key: tuple[int, int],
+        event: Any,
+        group_id: int,
+        sender_id: int,
+        flow_id: str,
+        seq: int,
+    ) -> None:
+        previous = self.delete_finalize_tasks.pop(key, None)
+        if previous:
+            previous.cancel()
+
+        async def finalize_after_pause() -> None:
+            try:
+                await asyncio.sleep(self.bulk_delete_idle_seconds)
+                flow = self.delete_flows.get(key)
+                if (
+                    flow
+                    and flow.get("flow_id") == flow_id
+                    and flow.get("stage") == "bulk"
+                    and flow.get("seq") == seq
+                    and flow.get("message_ids")
+                ):
+                    await self.queues["delete"].put(
+                        (event, group_id, sender_id, ("delete_bulk_auto_finish", (flow_id, seq)))
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if self.delete_finalize_tasks.get(key) is asyncio.current_task():
+                    self.delete_finalize_tasks.pop(key, None)
+
+        self.delete_finalize_tasks[key] = asyncio.create_task(
+            finalize_after_pause(), name=f"foxchanel-bulk-delete-{group_id}"
         )
 
     async def _resolve_message_channel(self, channel_ref: str) -> Any:
@@ -947,7 +1022,7 @@ class FoxChanel:
         await event.reply(success)
 
     async def _handle_delete_action(
-        self, event: Any, group_id: int, sender_id: int, action: str, value: str
+        self, event: Any, group_id: int, sender_id: int, action: str, value: Any
     ) -> None:
         key = (group_id, sender_id)
         flow = self.delete_flows.get(key)
@@ -957,14 +1032,41 @@ class FoxChanel:
             if not record.get("channel"):
                 await event.reply("ابتدا کانال این گروه را با «ثبت کانال [لینک]» ثبت کنید.")
                 return
-            self.delete_flows[key] = {"stage": "choice", "created": time.monotonic()}
+            self._clear_delete_flow(key)
+            self.delete_flows[key] = {
+                "flow_id": uuid.uuid4().hex,
+                "stage": "choice",
+                "created": time.monotonic(),
+            }
             await self._reply_delete_choice_prompt(event)
             return
+
+        if action == "delete_bulk_auto_finish":
+            target_flow_id, target_seq = value
+            if (
+                flow is None
+                or flow.get("flow_id") != target_flow_id
+                or flow.get("stage") != "bulk"
+                or flow.get("seq") != target_seq
+            ):
+                return
+            message_ids = list(flow.get("message_ids", []))
+            self._clear_delete_flow(key)
+            if not message_ids:
+                return
+            await self._delete_channel_messages(event, group_id, message_ids)
+            return
+
         if action == "delete_cancel":
-            self.delete_flows.pop(key, None)
+            if flow is None:
+                return
+            self._clear_delete_flow(key)
             await event.reply("✅ فرایند پاک پیام لغو شد؛ هیچ پیامی پاک نشد.")
             return
-        if flow is None:
+
+        if flow is None or (value and flow.get("flow_id") != value):
+            if action in {"delete_single_input", "delete_bulk_input", "delete_bulk_finish"} and value:
+                return
             await event.reply("فرایند پاک پیام فعال نیست؛ برای شروع «پاک پیام» را بفرستید.")
             return
 
@@ -977,7 +1079,12 @@ class FoxChanel:
             await self._reply_delete_single_prompt(event)
             return
         if action == "delete_choose_bulk":
-            flow.update({"stage": "bulk", "message_ids": [], "created": time.monotonic()})
+            flow.update({
+                "stage": "bulk",
+                "message_ids": [],
+                "seq": 0,
+                "created": time.monotonic(),
+            })
             await self._reply_delete_bulk_prompt(event)
             return
 
@@ -988,36 +1095,49 @@ class FoxChanel:
                     "برای پاک یک پیام، فقط یک لینک یا یک پیام فورواردشده بفرستید."
                 )
             await self._delete_channel_messages(event, group_id, message_ids)
-            self.delete_flows.pop(key, None)
+            self._clear_delete_flow(key)
             return
 
         if action == "delete_bulk_input":
-            incoming_ids = await self._delete_targets_from_event(event, group_id)
+            try:
+                incoming_ids = await self._delete_targets_from_event(event, group_id)
+            except UserFacingError as error:
+                now = time.monotonic()
+                if (
+                    flow.get("last_error") == str(error)
+                    and now - float(flow.get("last_error_at") or 0) < 1.5
+                ):
+                    return
+                flow["last_error"] = str(error)
+                flow["last_error_at"] = now
+                raise
             existing_ids = list(flow.get("message_ids", []))
             combined_ids = list(dict.fromkeys([*existing_ids, *incoming_ids]))
             if len(combined_ids) > MAX_BULK_DELETE_TARGETS:
+                self._clear_delete_flow(key)
                 raise UserFacingError(
-                    f"حداکثر {MAX_BULK_DELETE_TARGETS} پیام را در هر نوبت می‌توانید انتخاب کنید."
+                    f"حداکثر {MAX_BULK_DELETE_TARGETS} پیام را در هر نوبت می‌توانید پاک کنید؛ هیچ پیامی پاک نشد."
                 )
+            seq = int(flow.get("seq", 0)) + 1
             flow["message_ids"] = combined_ids
+            flow["seq"] = seq
             flow["created"] = time.monotonic()
-            added_count = len(combined_ids) - len(existing_ids)
-            await event.reply(
-                f"✅ {added_count} پیام جدید ثبت شد؛ مجموعاً {len(combined_ids)} پیام آماده است. "
-                "برای افزودن پیام‌های دیگر، لینک یا فوروارد بفرستید؛ برای اجرای حذف «حذف» و برای لغو «لغو» را بفرستید."
+            flow.pop("last_error", None)
+            flow.pop("last_error_at", None)
+            self._arm_bulk_delete_finalize(
+                key, event, group_id, sender_id, str(flow["flow_id"]), seq
             )
             return
 
         if action == "delete_bulk_finish":
             message_ids = list(flow.get("message_ids", []))
+            self._clear_delete_flow(key)
             if not message_ids:
-                await event.reply("هنوز پیامی انتخاب نشده؛ لینک یا فوروارد بفرستید یا «لغو» کنید.")
                 return
             await self._delete_channel_messages(event, group_id, message_ids)
-            self.delete_flows.pop(key, None)
             return
 
-        await event.reply("مرحلهٔ پاک پیام شناخته نشد؛ «لغو» بفرستید و دوباره شروع کنید.")
+        await event.reply("مرحلهٔ پاک پیام شناخته نشد؛ دوباره «پاک پیام» را بفرستید.")
 
     async def _group_title(self, event: Any) -> str:
         try:

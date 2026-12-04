@@ -373,13 +373,18 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await app.close()
 
-    async def test_bulk_delete_collects_multiple_links_then_deletes_exact_ids(self):
+    async def test_bulk_delete_collects_multiple_links_and_forwards_automatically_without_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
             target_entity = await client.get_entity("batch_channel")
-            for message_id in (702, 703, 704):
+            for message_id in (701, 702, 703, 704):
                 client.saved_messages[(str(target_entity), message_id)] = SimpleNamespace(id=message_id)
-            app = FoxChanel(client, global_owner_id=37858988, state_path=Path(tmp) / "state.json")
+            app = FoxChanel(
+                client,
+                global_owner_id=37858988,
+                state_path=Path(tmp) / "state.json",
+                bulk_delete_idle_seconds=0.08,
+            )
             await app.start()
             try:
                 await app.registry.set_channel(-10001, "@batch_channel")
@@ -388,44 +393,149 @@ class AsyncStateTests(unittest.IsolatedAsyncioTestCase):
                     await app.on_message(event)
                     await app.queues["delete"].join()
 
+                # 1. Links sent in bulk mode delete automatically without typing «حذف» or «لغو».
                 await send(FakeEvent("پاک پیام"))
-                await send(FakeEvent("۲"))
+                choose_bulk = FakeEvent("۲")
+                await send(choose_bulk)
+                self.assertNotIn("حذف", choose_bulk.replies[0])
+                self.assertNotIn("لغو", choose_bulk.replies[0])
+
                 links = FakeEvent(
-                    "https://splus.ir/batch_channel/702,https://splus.ir/batch_channel/703"
+                    "https://splus.ir/batch_channel/701\nhttps://splus.ir/batch_channel/702"
                 )
                 await send(links)
-                self.assertFalse(client.deleted)
-                self.assertEqual(app.delete_flows[(-10001, 37858988)]["message_ids"], [702, 703])
-
-                forwarded_message = SimpleNamespace(
-                    id=55,
-                    raw_text="پیام فورواردشده",
-                    media=None,
-                    entities=[],
-                    fwd_from=SimpleNamespace(
-                        from_id=SimpleNamespace(title="batch_channel"),
-                        channel_post=704,
-                        saved_from_peer=None,
-                        saved_from_msg_id=None,
-                    ),
-                )
-                await send(FakeEvent("پیام فورواردشده", message=forwarded_message))
-                self.assertEqual(app.delete_flows[(-10001, 37858988)]["message_ids"], [702, 703, 704])
-
-                finish = FakeEvent("حذف")
-                await send(finish)
-                self.assertEqual(client.deleted[-1], (target_entity, [702, 703, 704]))
-                self.assertEqual(finish.replies[-1], "✅ 3 پیام از کانال پاک شد.")
+                finalize_task = app.delete_finalize_tasks[(-10001, 37858988)]
+                await asyncio.wait_for(finalize_task, timeout=2)
+                await app.queues["delete"].join()
+                self.assertEqual(client.deleted[-1], (target_entity, [701, 702]))
+                self.assertEqual(links.replies, ["✅ 2 پیام از کانال پاک شد."])
                 self.assertFalse(app.delete_flows)
 
+                # 2. Multi-selected forwarded messages arrive in a burst and delete in one batch without spam.
                 await send(FakeEvent("پاک پیام"))
                 await send(FakeEvent("2"))
-                await send(FakeEvent("https://splus.ir/batch_channel/705"))
-                missing_finish = FakeEvent("حذف")
-                await send(missing_finish)
-                self.assertEqual(len(client.deleted), 1)
-                self.assertIn("هیچ‌کدام پاک نشدند", missing_finish.replies[-1])
+                fwd_events = []
+                for idx, post_id in enumerate((703, 704), start=55):
+                    forwarded_message = SimpleNamespace(
+                        id=idx,
+                        raw_text="پیام فورواردشده",
+                        media=None,
+                        entities=[],
+                        fwd_from=SimpleNamespace(
+                            from_id=SimpleNamespace(title="batch_channel"),
+                            channel_post=post_id,
+                            saved_from_peer=None,
+                            saved_from_msg_id=None,
+                        ),
+                    )
+                    fwd_event = FakeEvent("پیام فورواردشده", message=forwarded_message)
+                    fwd_events.append(fwd_event)
+                    await app.on_message(fwd_event)
+                await app.queues["delete"].join()
+                finalize_task = app.delete_finalize_tasks[(-10001, 37858988)]
+                await asyncio.wait_for(finalize_task, timeout=2)
+                await app.queues["delete"].join()
+                self.assertEqual(client.deleted[-1], (target_entity, [703, 704]))
+                self.assertEqual(fwd_events[0].replies, [])
+                self.assertEqual(fwd_events[1].replies, ["✅ 2 پیام از کانال پاک شد."])
+                self.assertFalse(app.delete_flows)
+
+                # 3. Missing message aborts safely AND closes flow so user doesn't have to type «لغو».
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("2"))
+                missing_link = FakeEvent("https://splus.ir/batch_channel/705")
+                await send(missing_link)
+                finalize_task = app.delete_finalize_tasks[(-10001, 37858988)]
+                await asyncio.wait_for(finalize_task, timeout=2)
+                await app.queues["delete"].join()
+                self.assertEqual(len(client.deleted), 2)
+                self.assertIn("هیچ‌کدام پاک نشدند", missing_link.replies[-1])
+                self.assertFalse(app.delete_flows)
+
+                # 4. Starting another command while an idle delete flow is open auto-closes it without «لغو».
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("2"))
                 self.assertIn((-10001, 37858988), app.delete_flows)
+                restart = FakeEvent("پاک پیام")
+                await send(restart)
+                self.assertIn("پاک پیام های کانال", restart.replies[0])
+            finally:
+                await app.close()
+
+    async def test_bulk_delete_handles_large_forward_burst_and_overflow_without_spam(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            target_entity = await client.get_entity("burst_channel")
+            for message_id in range(1, 110):
+                client.saved_messages[(str(target_entity), message_id)] = SimpleNamespace(id=message_id)
+            app = FoxChanel(
+                client,
+                global_owner_id=37858988,
+                state_path=Path(tmp) / "state.json",
+                bulk_delete_idle_seconds=0.08,
+            )
+            await app.start()
+            try:
+                await app.registry.set_channel(-10001, "@burst_channel")
+
+                async def send(event):
+                    await app.on_message(event)
+                    await app.queues["delete"].join()
+
+                # 45 messages forwarded simultaneously (> old queue size 32) all delete in one batch.
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("2"))
+                batch_events = []
+                for post_id in range(1, 46):
+                    msg = SimpleNamespace(
+                        id=1000 + post_id,
+                        raw_text="پست",
+                        media=None,
+                        entities=[],
+                        fwd_from=SimpleNamespace(
+                            from_id=SimpleNamespace(title="burst_channel"),
+                            channel_post=post_id,
+                            saved_from_peer=None,
+                            saved_from_msg_id=None,
+                        ),
+                    )
+                    ev = FakeEvent("پست", message=msg)
+                    batch_events.append(ev)
+                    await app.on_message(ev)
+                await app.queues["delete"].join()
+                finalize_task = app.delete_finalize_tasks[(-10001, 37858988)]
+                await asyncio.wait_for(finalize_task, timeout=2)
+                await app.queues["delete"].join()
+                self.assertEqual(client.deleted[-1], (target_entity, list(range(1, 46))))
+                all_replies = [reply for ev in batch_events for reply in ev.replies]
+                self.assertEqual(all_replies, ["✅ 45 پیام از کانال پاک شد."])
+
+                # >100 forwarded messages abort cleanly with a single error and zero partial deletes.
+                await send(FakeEvent("پاک پیام"))
+                await send(FakeEvent("2"))
+                overflow_events = []
+                for post_id in range(1, 106):
+                    msg = SimpleNamespace(
+                        id=2000 + post_id,
+                        raw_text="پست",
+                        media=None,
+                        entities=[],
+                        fwd_from=SimpleNamespace(
+                            from_id=SimpleNamespace(title="burst_channel"),
+                            channel_post=post_id,
+                            saved_from_peer=None,
+                            saved_from_msg_id=None,
+                        ),
+                    )
+                    ev = FakeEvent("پست", message=msg)
+                    overflow_events.append(ev)
+                    await app.on_message(ev)
+                await app.queues["delete"].join()
+                self.assertEqual(len(client.deleted), 1)
+                overflow_replies = [reply for ev in overflow_events for reply in ev.replies]
+                self.assertEqual(len(overflow_replies), 1)
+                self.assertIn("هیچ پیامی پاک نشد", overflow_replies[0])
+                self.assertFalse(app.delete_flows)
             finally:
                 await app.close()
 
